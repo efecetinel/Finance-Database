@@ -1,0 +1,90 @@
+name: Şema yedeği
+
+on:
+  schedule:
+    - cron: '17 3 * * *'   # her gün 03:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sema-yedek
+  cancel-in-progress: false
+
+jobs:
+  yedek:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      DB_URL: ${{ secrets.DB_URL }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: PostgreSQL 17 istemcisi
+        run: |
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -fsSo /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list > /dev/null
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq postgresql-client-17
+          echo "/usr/lib/postgresql/17/bin" >> "$GITHUB_PATH"
+
+      - name: Şema, fonksiyonlar, cron
+        run: |
+          set -euo pipefail
+          test -n "$DB_URL" || { echo "DB_URL gizli ayarı yok"; exit 1; }
+          rm -rf sema fonksiyonlar cron
+          mkdir -p sema fonksiyonlar cron
+
+          pg_dump "$DB_URL" --schema-only --no-owner --no-privileges --schema=public -f sema/public.sql
+          sed -i '/^-- Dumped by pg_dump version/d;/^-- Dumped from database version/d;/^\\restrict /d;/^\\unrestrict /d' sema/public.sql
+
+          psql "$DB_URL" -X -At -v ON_ERROR_STOP=1 -c "
+            select coalesce(json_agg(json_build_object('ad', p.proname, 'kod', pg_get_functiondef(p.oid))
+                   order by p.proname, pg_get_function_identity_arguments(p.oid)), '[]')
+            from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+            where n.nspname = 'public' and p.prokind in ('f','p')
+              and not exists (select 1 from pg_depend d where d.objid = p.oid and d.deptype = 'e')" > /tmp/fonk.json
+
+          psql "$DB_URL" -X -v ON_ERROR_STOP=1 --csv -c "
+            select jobname, schedule, active, command from cron.job order by jobname" > cron/isler.csv
+
+          psql "$DB_URL" -X -At -v ON_ERROR_STOP=1 -c "
+            select coalesce(json_agg(value), '[]') from public.runner_settings where length(value) >= 12" > /tmp/gizli.json
+
+          python3 - <<'PY'
+          import json, os, collections
+          fonk = json.load(open('/tmp/fonk.json'))
+          say = collections.Counter(f['ad'] for f in fonk)
+          sira = collections.Counter()
+          for f in fonk:
+              ad = f['ad']
+              sira[ad] += 1
+              dosya = ad if say[ad] == 1 else f"{ad}__{sira[ad]}"
+              with open(f'fonksiyonlar/{dosya}.sql', 'w') as h:
+                  h.write(f['kod'].rstrip() + ';\n')
+          gizli = [g for g in json.load(open('/tmp/gizli.json')) if g]
+          for klasor in ('sema', 'fonksiyonlar', 'cron'):
+              for kok, _, dosyalar in os.walk(klasor):
+                  for d in dosyalar:
+                      yol = os.path.join(kok, d)
+                      metin = open(yol).read()
+                      yeni = metin
+                      for g in gizli:
+                          yeni = yeni.replace(g, '<GIZLI>')
+                      if yeni != metin:
+                          open(yol, 'w').write(yeni)
+                          print('anahtar maskelendi:', yol)
+          print('fonksiyon:', len(fonk))
+          PY
+          rm -f /tmp/fonk.json /tmp/gizli.json
+
+      - name: Commit
+        run: |
+          git config user.name "sema-yedek"
+          git config user.email "sema-yedek@users.noreply.github.com"
+          git add -A sema fonksiyonlar cron
+          if git diff --cached --quiet; then echo "değişiklik yok"; exit 0; fi
+          git commit -q -m "Şema yedeği $(date -u +%Y-%m-%d)"
+          git push
