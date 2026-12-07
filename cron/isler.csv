@@ -1,0 +1,60 @@
+jobname,schedule,active,command
+evds-collect-1,5 13 * * 1-5,t,set statement_timeout=0; select public.evds_collect()
+evds-collect-2,15 13 * * 1-5,t,set statement_timeout=0; select public.evds_collect()
+evds-fire,0 13 * * 1-5,t,select public.evds_fire()
+kazanc-collect-1,25 22 * * 1-5,t,set statement_timeout=0; select public.kazanc_collect()
+kazanc-collect-2,30 22 * * 1-5,t,set statement_timeout=0; select public.kazanc_collect()
+kazanc-collect-3,40 22 * * 1-5,t,set statement_timeout=0; select public.kazanc_collect()
+kazanc-collect-4,45 22 * * 1-5,t,set statement_timeout=0; select public.kazanc_collect()
+kazanc-collect-5,0 23 * * 1-5,t,set statement_timeout=0; select public.kazanc_collect()
+kazanc-fire-1,10 22 * * 1-5,t,"call public.kazanc_fire2(false, 600, true)"
+kazanc-fire-1b,12 22 * * 1-5,t,"call public.kazanc_fire2(false, 600, false)"
+kazanc-fire-1c,14 22 * * 1-5,t,"call public.kazanc_fire2(false, 600, false)"
+kazanc-fire-1d,16 22 * * 1-5,t,"call public.kazanc_fire2(false, 600, false)"
+kazanc-fire-1e,18 22 * * 1-5,t,"call public.kazanc_fire2(false, 600, false)"
+kazanc-fire-1f,20 22 * * 1-5,t,"call public.kazanc_fire2(false, 600, false)"
+kazanc-fire-1g,22 22 * * 1-5,t,"call public.kazanc_fire2(false, 600, false)"
+kazanc-fire-2,35 22 * * 1-5,t,"call public.kazanc_fire2(true, 600, false)"
+kb-gece-ath-ekle,10 6 * * 2-6,t,set statement_timeout=0; select public.kb_ath_ekle(14)
+kb-gece-collect-1,17 6 * * 2-6,t,select public.kb_collect(400)
+kb-gece-collect-2,23 6 * * 2-6,t,select public.kb_collect(400)
+kb-gece-collect-3,29 6 * * 2-6,t,select public.kb_collect(400)
+kb-gece-ekle,12 6 * * 2-6,t,set statement_timeout=0; select public.kb_pead_ekle()
+kb-gece-fire-1,13 6 * * 2-6,t,call public.kb_fire(400)
+kb-gece-fire-2,19 6 * * 2-6,t,call public.kb_fire(400)
+kb-gece-fire-3,25 6 * * 2-6,t,call public.kb_fire(400)
+kb-gece-sinif,33 6 * * 2-6,t,set statement_timeout=0; select public.kb_sinif_yaz(1000)
+sh-aksam-collect-1,50 22 * * 1-5,t,set statement_timeout=0; select public.sh_daily_collect()
+sh-aksam-collect-2,50 23 * * 1-5,t,set statement_timeout=0; select public.sh_daily_collect()
+sh-aksam-collect-3,10 1 * * 2-6,t,set statement_timeout=0; select public.sh_daily_collect()
+sh-aksam-fire-1,40 22 * * 1-5,t,set statement_timeout=0; select public.sh_daily_fire()
+sh-aksam-fire-2,40 23 * * 1-5,t,set statement_timeout=0; select public.sh_daily_fire()
+sh-aksam-fire-3,0 1 * * 2-6,t,set statement_timeout=0; select public.sh_daily_fire()
+sh-daily-collect,50 4 * * 2-6,t,set statement_timeout=0; select public.sh_daily_collect()
+sh-daily-collect2,30 5 * * 2-6,t,set statement_timeout=0; select public.sh_daily_collect()
+sh-daily-fire,40 4 * * 2-6,t,set statement_timeout=0; select public.sh_daily_fire()
+sh-gece-collect-1,8 5 * * 2-6,t,set statement_timeout=0; select public.sh_gece_collect()
+sh-gece-collect-2,16 5 * * 2-6,t,set statement_timeout=0; select public.sh_gece_collect()
+sh-gece-collect-3,24 5 * * 2-6,t,set statement_timeout=0; select public.sh_gece_collect()
+sh-gece-collect-4,32 5 * * 2-6,t,set statement_timeout=0; select public.sh_gece_collect()
+sh-gece-fire,0 5 * * 2-6,t,set statement_timeout=0; select public.sh_gece_fire()
+tl-mevduat-endeks-1,25 13 * * 1-5,t,select public.tl_mevduat_endeks_yenile()
+tl-mevduat-endeks-2,5 20 * * 1-5,t,select public.tl_mevduat_endeks_yenile()
+tr-gece-collect-1,38 19 * * 1-5,t,set statement_timeout=0; select public.tr_gece_collect(true)
+tr-gece-collect-2,44 19 * * 1-5,t,set statement_timeout=0; select public.tr_gece_collect(true)
+tr-gece-collect-3,52 19 * * 1-5,t,set statement_timeout=0; select public.tr_gece_collect(false)
+tr-gece-divs-0,36 19 * * 1-5,t,"select public.tr_gece_fire('divs',0)"
+tr-gece-divs-1,37 19 * * 1-5,t,"select public.tr_gece_fire('divs',1)"
+tr-gece-divs-2,40 19 * * 1-5,t,"select public.tr_gece_fire('divs',2)"
+tr-gece-divs-collect-1,47 19 * * 1-5,t,set statement_timeout=0; select public.tr_gece_collect_divs()
+tr-gece-divs-collect-2,56 19 * * 1-5,t,set statement_timeout=0; select public.tr_gece_collect_divs()
+tr-gece-eod-0,30 19 * * 1-5,t,"select public.tr_gece_fire('eod',0)"
+tr-gece-eod-1,31 19 * * 1-5,t,"select public.tr_gece_fire('eod',1)"
+tr-gece-eod-2,32 19 * * 1-5,t,"select public.tr_gece_fire('eod',2)"
+tr-gece-split-0,33 19 * * 1-5,t,"select public.tr_gece_fire('splits',0)"
+tr-gece-split-1,34 19 * * 1-5,t,"select public.tr_gece_fire('splits',1)"
+tr-gece-split-2,35 19 * * 1-5,t,"select public.tr_gece_fire('splits',2)"
+vix-collect-1,35 22 * * 1-5,t,select public.vix_collect()
+vix-collect-2,5 6 * * 2-6,t,select public.vix_collect()
+vix-fire-1,30 22 * * 1-5,t,select public.vix_fire()
+vix-fire-2,0 6 * * 2-6,t,select public.vix_fire()

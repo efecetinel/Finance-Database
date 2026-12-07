@@ -1,0 +1,5 @@
+CREATE OR REPLACE FUNCTION public.tln(v bigint)
+ RETURNS text
+ LANGUAGE sql
+ IMMUTABLE
+AS $function$ select replace(to_char(v,'FM999,999'),',','.') $function$;
