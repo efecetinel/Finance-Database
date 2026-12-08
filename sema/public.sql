@@ -31,6 +31,106 @@ COMMENT ON SCHEMA public IS 'standard public schema';
 
 
 --
+-- Name: abd_faiz_collect(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.abd_faiz_collect() RETURNS integer
+    LANGUAGE plpgsql
+    AS $$
+declare r record; v_n int := 0; v_satir int; v_fark jsonb;
+begin
+  for r in
+    select i.id, i.kaynak, h.status_code, h.content, h.error_msg
+      from public.abd_faiz_istek i join net._http_response h on h.id = i.req and h.created >= i.at - interval '2 minutes'
+     where i.durum = 'gonderildi' and i.kaynak <> 'fed_ebp'
+  loop
+    begin
+      if r.status_code <> 200 then raise exception 'HTTP %', r.status_code; end if;
+      with p as (select * from public.abd_faiz_parse(r.kaynak, r.content)),
+      fk as (select jsonb_agg(jsonb_build_array(p.kod, p.tarih, m.value, p.deger)) j
+               from p join public.macro_series m on m.series_code = p.kod and m.date = p.tarih
+              where abs(m.value - p.deger) > 0.0001),
+      ins as (insert into public.macro_series (series_code, date, value) select kod, tarih, deger from p
+              on conflict (series_code, date) do nothing returning 1)
+      select (select count(*) from ins), (select j from fk) into v_satir, v_fark;
+      if v_fark is not null then
+        insert into public.veri_log (kapsam, sorun, kanit, islem, gerekce, durum)
+        values ('macro_series', 'Gece işi: kaynakta geçmiş değer farklı (' || r.kaynak || ')', jsonb_build_object('farklar [kod,tarih,mevcut,kaynak]', v_fark),
+                'Üzerine yazılmadı', 'abd_faiz_collect kuralı (Efe 8 Aralık)', 'incelenecek');
+      end if;
+      update public.abd_faiz_istek set durum = 'tamam', satir = v_satir, fark = coalesce(jsonb_array_length(v_fark), 0) where id = r.id;
+    exception when others then
+      update public.abd_faiz_istek set durum = 'hata', hata = left(coalesce(r.error_msg, sqlerrm), 300) where id = r.id;
+    end;
+    v_n := v_n + 1;
+  end loop;
+  return v_n;
+end $$;
+
+
+--
+-- Name: abd_faiz_fire(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.abd_faiz_fire() RETURNS integer
+    LANGUAGE plpgsql
+    AS $$
+declare v_yillar int[]; v_y int; v_key text; v_bas text; r record; v_n int := 0;
+begin
+  v_yillar := case when extract(month from current_date) = 1 then array[extract(year from current_date)::int - 1, extract(year from current_date)::int] else array[extract(year from current_date)::int] end;
+  foreach v_y in array v_yillar loop
+    insert into public.abd_faiz_istek (kaynak, url) values
+      ('hazine_nominal', 'https://home.treasury.gov/resource-center/data-chart-center/interest-rates/daily-treasury-rates.csv/' || v_y || '/all?type=daily_treasury_yield_curve&field_tdr_date_value=' || v_y || '&page&_format=csv'),
+      ('hazine_reel', 'https://home.treasury.gov/resource-center/data-chart-center/interest-rates/daily-treasury-rates.csv/' || v_y || '/all?type=daily_treasury_real_yield_curve&field_tdr_date_value=' || v_y || '&page&_format=csv');
+  end loop;
+  insert into public.abd_faiz_istek (kaynak, url) values ('nyfed_effr', 'https://markets.newyorkfed.org/api/rates/unsecured/effr/last/10.json');
+  v_bas := to_char(current_date - 150, 'YYYY-MM-DD');
+  insert into public.abd_faiz_istek (kaynak, url)
+    select 'fred:' || s, 'https://api.stlouisfed.org/fred/series/observations?series_id=' || s || '&file_type=json&observation_start=' || v_bas
+      from unnest(array['BAA10Y','BAA','AAA','DRTSCILM','DRIWCIL','MICH','EXPINF1YR','T10YIE','CPILFESL','LOANS','BUSLOANS','CPIAUCSL']) s;
+  select value into v_key from public.runner_settings where key = 'fred_api_key';
+  for r in select id, kaynak, url from public.abd_faiz_istek where durum = 'bekliyor' and kaynak <> 'fed_ebp' order by id for update skip locked loop
+    update public.abd_faiz_istek
+       set req = net.http_get(r.url || case when r.kaynak like 'fred:%' then '&api_key=' || v_key else '' end,
+                              headers := '{"User-Agent":"Mozilla/5.0"}'::jsonb, timeout_milliseconds := 120000),
+           at = now(), durum = 'gonderildi'
+     where id = r.id;
+    v_n := v_n + 1;
+  end loop;
+  return v_n;
+end $$;
+
+
+--
+-- Name: abd_faiz_parse(text, text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.abd_faiz_parse(p_kaynak text, p_content text) RETURNS TABLE(kod text, tarih date, deger real)
+    LANGUAGE sql IMMUTABLE
+    AS $_$
+  with hdr as (select string_to_array(replace(split_part(p_content, E'\n', 1), '"', ''), ',') h),
+  csv as (select string_to_array(line, ',') f from regexp_split_to_table(p_content, E'\n') line where line ~ '^\d{2}/\d{2}/\d{4},'),
+  nom(ad, kod) as (values ('1 Mo','DGS1MO'),('3 Mo','DGS3MO'),('6 Mo','DGS6MO'),('1 Yr','DGS1'),('2 Yr','DGS2'),('3 Yr','DGS3'),('5 Yr','DGS5'),('7 Yr','DGS7'),('10 Yr','DGS10'),('20 Yr','DGS20'),('30 Yr','DGS30')),
+  reel(ad, kod) as (values ('5 YR','DFII5'),('10 YR','DFII10'))
+  select n.kod, to_date(c.f[1], 'MM/DD/YYYY'), c.f[array_position(hdr.h, n.ad)]::real
+    from csv c, hdr, nom n
+   where p_kaynak = 'hazine_nominal' and array_position(hdr.h, n.ad) is not null and c.f[array_position(hdr.h, n.ad)] ~ '^-?[0-9]+(\.[0-9]+)?$'
+  union all
+  select r.kod, to_date(c.f[1], 'MM/DD/YYYY'), c.f[array_position(hdr.h, r.ad)]::real
+    from csv c, hdr, reel r
+   where p_kaynak = 'hazine_reel' and array_position(hdr.h, r.ad) is not null and c.f[array_position(hdr.h, r.ad)] ~ '^-?[0-9]+(\.[0-9]+)?$'
+  union all
+  select 'DFF', (e->>'effectiveDate')::date, (e->>'percentRate')::real
+    from jsonb_array_elements(case when p_kaynak = 'nyfed_effr' then p_content::jsonb -> 'refRates' else '[]'::jsonb end) e
+   where e->>'type' = 'EFFR' and e->>'percentRate' is not null
+  union all
+  select substr(p_kaynak, 6), (e->>'date')::date, (e->>'value')::real
+    from jsonb_array_elements(case when p_kaynak like 'fred:%' then p_content::jsonb -> 'observations' else '[]'::jsonb end) e
+   where e->>'value' ~ '^-?[0-9]+(\.[0-9]+)?$'
+$_$;
+
+
+--
 -- Name: acc_a_build(); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -2737,6 +2837,74 @@ begin
   update gap_news set rid=net.http_get('https://stocknewsapi.com/api/v1?tickers='||split_part(r.code,'_',1)||'&items=10&date='||to_char(r.date-1,'MMDDYYYY')||'-'||to_char(r.date,'MMDDYYYY')||'&token='||k) where id=r.id;
   c:=c+1;
  end loop; return c;
+end $$;
+
+
+--
+-- Name: gz_ebp_collect(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.gz_ebp_collect() RETURNS integer
+    LANGUAGE plpgsql
+    AS $$
+declare r record; v_n int := 0; v_yeni int; v_eski jsonb;
+begin
+  for r in
+    select i.id, h.status_code, h.content, h.error_msg
+      from public.abd_faiz_istek i join net._http_response h on h.id = i.req and h.created >= i.at - interval '2 minutes'
+     where i.durum = 'gonderildi' and i.kaynak = 'fed_ebp'
+  loop
+    begin
+      if r.status_code <> 200 or r.content !~ '^date,gz_spread,ebp' then raise exception 'HTTP % / beklenmeyen içerik', r.status_code; end if;
+      create temp table if not exists gz_ebp_tmp (kod text, tarih date, deger real) on commit drop;
+      insert into gz_ebp_tmp
+        select k.kod, x[1]::date, (case k.kod when 'GZ_SPREAD' then x[2] else x[3] end)::real
+          from (select string_to_array(line, ',') x from regexp_split_to_table(r.content, E'\n') line where line ~ '^\d{4}-\d{2}-\d{2},') l,
+               (values ('GZ_SPREAD'), ('EBP')) k(kod)
+         where (case k.kod when 'GZ_SPREAD' then x[2] else x[3] end) ~ '^-?[0-9]';
+      select jsonb_agg(jsonb_build_array(m.series_code, m.date, m.value, t.deger)) into v_eski
+        from gz_ebp_tmp t join public.macro_series m on m.series_code = t.kod and m.date = t.tarih
+       where abs(m.value - t.deger) > 1e-6;
+      with up as (
+        insert into public.macro_series as m (series_code, date, value) select kod, tarih, deger from gz_ebp_tmp
+        on conflict (series_code, date) do update set value = excluded.value where abs(m.value - excluded.value) > 1e-6
+        returning (xmax = 0) yeni)
+      select count(*) filter (where yeni) into v_yeni from up;
+      if v_eski is not null or v_yeni > 0 then
+        insert into public.veri_log (kapsam, sorun, kanit, islem, gerekce, durum)
+        values ('macro_series', 'GZ_SPREAD/EBP aylık güncelleme (Fed ebp_csv.csv)',
+                jsonb_build_object('yeni_satir', v_yeni, 'revize_sayisi', coalesce(jsonb_array_length(v_eski), 0), 'eski_degerler [kod,tarih,eski,yeni]', v_eski),
+                'Yeni aylar eklendi; revize edilen geçmiş değerlerin üzerine yazıldı (eski değerler kanit''ta)', 'Efe 8 Aralık: GZ/EBP revizyonları üzerine yazılır', 'tamam');
+      end if;
+      insert into public.runner_settings (key, value, updated_at) values ('gz_ebp_son_ay', to_char(current_date, 'YYYY-MM'), now())
+        on conflict (key) do update set value = excluded.value, updated_at = now();
+      update public.abd_faiz_istek set durum = 'tamam', satir = v_yeni, fark = coalesce(jsonb_array_length(v_eski), 0) where id = r.id;
+    exception when others then
+      update public.abd_faiz_istek set durum = 'hata', hata = left(coalesce(r.error_msg, sqlerrm), 300) where id = r.id;
+    end;
+    v_n := v_n + 1;
+  end loop;
+  return v_n;
+end $$;
+
+
+--
+-- Name: gz_ebp_fire(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.gz_ebp_fire() RETURNS integer
+    LANGUAGE plpgsql
+    AS $$
+declare v_isgunu int; v_ay text := to_char(current_date, 'YYYY-MM');
+begin
+  select count(*) into v_isgunu from generate_series(date_trunc('month', current_date)::date, current_date, '1 day') d where extract(isodow from d) < 6;
+  if v_isgunu < 6 or v_isgunu > 8 then return 0; end if;
+  if (select value from public.runner_settings where key = 'gz_ebp_son_ay') = v_ay then return 0; end if;
+  insert into public.abd_faiz_istek (kaynak, url, req, at, durum)
+  values ('fed_ebp', 'https://www.federalreserve.gov/econres/notes/feds-notes/ebp_csv.csv',
+          net.http_get('https://www.federalreserve.gov/econres/notes/feds-notes/ebp_csv.csv', headers := '{"User-Agent":"Mozilla/5.0"}'::jsonb, timeout_milliseconds := 120000),
+          now(), 'gonderildi');
+  return 1;
 end $$;
 
 
@@ -12437,6 +12605,44 @@ end $$;
 
 
 --
+-- Name: abd_faiz_istek; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.abd_faiz_istek (
+    id integer NOT NULL,
+    kaynak text NOT NULL,
+    url text NOT NULL,
+    req bigint,
+    at timestamp with time zone,
+    durum text DEFAULT 'bekliyor'::text NOT NULL,
+    satir integer,
+    fark integer,
+    hata text,
+    olusturuldu timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: abd_faiz_istek_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.abd_faiz_istek_id_seq
+    AS integer
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: abd_faiz_istek_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.abd_faiz_istek_id_seq OWNED BY public.abd_faiz_istek.id;
+
+
+--
 -- Name: av19_cand_id_seq; Type: SEQUENCE; Schema: public; Owner: -
 --
 
@@ -14696,6 +14902,13 @@ CREATE TABLE public.vix_istek (
 
 
 --
+-- Name: abd_faiz_istek id; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.abd_faiz_istek ALTER COLUMN id SET DEFAULT nextval('public.abd_faiz_istek_id_seq'::regclass);
+
+
+--
 -- Name: bilanco_takvim_istek id; Type: DEFAULT; Schema: public; Owner: -
 --
 
@@ -14707,6 +14920,14 @@ ALTER TABLE ONLY public.bilanco_takvim_istek ALTER COLUMN id SET DEFAULT nextval
 --
 
 ALTER TABLE ONLY public.veri_log ALTER COLUMN id SET DEFAULT nextval('public.veri_log_id_seq'::regclass);
+
+
+--
+-- Name: abd_faiz_istek abd_faiz_istek_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.abd_faiz_istek
+    ADD CONSTRAINT abd_faiz_istek_pkey PRIMARY KEY (id);
 
 
 --
@@ -15716,6 +15937,12 @@ ALTER TABLE ONLY public.shares_history
 ALTER TABLE ONLY public.symbol_stats
     ADD CONSTRAINT symbol_stats_symbol_id_fkey FOREIGN KEY (symbol_id) REFERENCES public.symbols(id) ON DELETE CASCADE NOT VALID;
 
+
+--
+-- Name: abd_faiz_istek; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.abd_faiz_istek ENABLE ROW LEVEL SECURITY;
 
 --
 -- Name: daily_bars auth_all; Type: POLICY; Schema: public; Owner: -

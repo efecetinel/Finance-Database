@@ -1,7 +1,12 @@
 jobname,schedule,active,command
+abd-faiz-collect-1,35 14 * * 1-5,t,set statement_timeout=0; select public.abd_faiz_collect()
+abd-faiz-collect-2,50 14 * * 1-5,t,set statement_timeout=0; select public.abd_faiz_collect()
+abd-faiz-fire,30 14 * * 1-5,t,select public.abd_faiz_fire()
 evds-collect-1,5 13 * * 1-5,t,set statement_timeout=0; select public.evds_collect()
 evds-collect-2,15 13 * * 1-5,t,set statement_timeout=0; select public.evds_collect()
 evds-fire,0 13 * * 1-5,t,select public.evds_fire()
+gz-ebp-collect,45 14 * * 1-5,t,set statement_timeout=0; select public.gz_ebp_collect()
+gz-ebp-fire,40 14 * * 1-5,t,select public.gz_ebp_fire()
 kazanc-collect-1,25 22 * * 1-5,t,set statement_timeout=0; select public.kazanc_collect()
 kazanc-collect-2,30 22 * * 1-5,t,set statement_timeout=0; select public.kazanc_collect()
 kazanc-collect-3,40 22 * * 1-5,t,set statement_timeout=0; select public.kazanc_collect()
