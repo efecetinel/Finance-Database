@@ -14,7 +14,7 @@ begin
   v_bas := to_char(current_date - 150, 'YYYY-MM-DD');
   insert into public.abd_faiz_istek (kaynak, url)
     select 'fred:' || s, 'https://api.stlouisfed.org/fred/series/observations?series_id=' || s || '&file_type=json&observation_start=' || v_bas
-      from unnest(array['BAA10Y','BAA','AAA','DRTSCILM','DRIWCIL','MICH','EXPINF1YR','T10YIE','CPILFESL','LOANS','BUSLOANS','CPIAUCSL']) s;
+      from unnest(array['BAA10Y','BAA','AAA','DRTSCILM','DRIWCIL','MICH','EXPINF1YR','T10YIE','CPILFESL','LOANS','BUSLOANS','CPIAUCSL','MTSDS133FMS','GDP','FGDEF','A822RY2Q224SBEA','A823RY2Q224SBEA','A829RY2Q224SBEA','PERMIT','UNRATE','SAHMREALTIME','ICSA']) s;
   select value into v_key from public.runner_settings where key = 'fred_api_key';
   for r in select id, kaynak, url from public.abd_faiz_istek where durum = 'bekliyor' and kaynak <> 'fed_ebp' order by id for update skip locked loop
     update public.abd_faiz_istek

@@ -37,7 +37,9 @@ COMMENT ON SCHEMA public IS 'standard public schema';
 CREATE FUNCTION public.abd_faiz_collect() RETURNS integer
     LANGUAGE plpgsql
     AS $$
-declare r record; v_n int := 0; v_satir int; v_fark jsonb;
+-- Revizyon kuralı: kaynakta geçmiş değer farklıysa üzerine yazılmaz, veri_log'a "incelenecek" düşer.
+-- İstisna (Efe, 9 Aralık 2026): fred:ICSA ve fred:PERMIT her yayında revize edilir → üzerine yazılır, eski değer veri_log'a.
+declare r record; v_n int := 0; v_satir int; v_fark jsonb; v_yaz boolean;
 begin
   for r in
     select i.id, i.kaynak, h.status_code, h.content, h.error_msg
@@ -46,17 +48,24 @@ begin
   loop
     begin
       if r.status_code <> 200 then raise exception 'HTTP %', r.status_code; end if;
+      v_yaz := r.kaynak in ('fred:ICSA','fred:PERMIT');
       with p as (select * from public.abd_faiz_parse(r.kaynak, r.content)),
       fk as (select jsonb_agg(jsonb_build_array(p.kod, p.tarih, m.value, p.deger)) j
                from p join public.macro_series m on m.series_code = p.kod and m.date = p.tarih
               where abs(m.value - p.deger) > 0.0001),
+      upd as (update public.macro_series m set value = p.deger from p
+               where v_yaz and m.series_code = p.kod and m.date = p.tarih and abs(m.value - p.deger) > 0.0001 returning 1),
       ins as (insert into public.macro_series (series_code, date, value) select kod, tarih, deger from p
               on conflict (series_code, date) do nothing returning 1)
       select (select count(*) from ins), (select j from fk) into v_satir, v_fark;
       if v_fark is not null then
         insert into public.veri_log (kapsam, sorun, kanit, islem, gerekce, durum)
-        values ('macro_series', 'Gece işi: kaynakta geçmiş değer farklı (' || r.kaynak || ')', jsonb_build_object('farklar [kod,tarih,mevcut,kaynak]', v_fark),
-                'Üzerine yazılmadı', 'abd_faiz_collect kuralı (Efe 8 Aralık)', 'incelenecek');
+        values ('macro_series',
+                case when v_yaz then 'Gece işi: revizyon yazıldı (' else 'Gece işi: kaynakta geçmiş değer farklı (' end || r.kaynak || ')',
+                jsonb_build_object('farklar [kod,tarih,mevcut,kaynak]', v_fark),
+                case when v_yaz then 'Üzerine yazıldı (eski değer kanıtta)' else 'Üzerine yazılmadı' end,
+                case when v_yaz then 'abd_faiz_collect istisnası (Efe 9 Aralık)' else 'abd_faiz_collect kuralı (Efe 8 Aralık)' end,
+                case when v_yaz then 'tamam' else 'incelenecek' end);
       end if;
       update public.abd_faiz_istek set durum = 'tamam', satir = v_satir, fark = coalesce(jsonb_array_length(v_fark), 0) where id = r.id;
     exception when others then
@@ -87,7 +96,7 @@ begin
   v_bas := to_char(current_date - 150, 'YYYY-MM-DD');
   insert into public.abd_faiz_istek (kaynak, url)
     select 'fred:' || s, 'https://api.stlouisfed.org/fred/series/observations?series_id=' || s || '&file_type=json&observation_start=' || v_bas
-      from unnest(array['BAA10Y','BAA','AAA','DRTSCILM','DRIWCIL','MICH','EXPINF1YR','T10YIE','CPILFESL','LOANS','BUSLOANS','CPIAUCSL']) s;
+      from unnest(array['BAA10Y','BAA','AAA','DRTSCILM','DRIWCIL','MICH','EXPINF1YR','T10YIE','CPILFESL','LOANS','BUSLOANS','CPIAUCSL','MTSDS133FMS','GDP','FGDEF','A822RY2Q224SBEA','A823RY2Q224SBEA','A829RY2Q224SBEA','PERMIT','UNRATE','SAHMREALTIME','ICSA']) s;
   select value into v_key from public.runner_settings where key = 'fred_api_key';
   for r in select id, kaynak, url from public.abd_faiz_istek where durum = 'bekliyor' and kaynak <> 'fed_ebp' order by id for update skip locked loop
     update public.abd_faiz_istek
@@ -2469,6 +2478,96 @@ begin
     n := n+1;
   end loop;
   return n;
+end $$;
+
+
+--
+-- Name: fiyat_ek_collect(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fiyat_ek_collect() RETURNS jsonb
+    LANGUAGE plpgsql
+    AS $$
+-- Yalnız yeni gün eklenir (bugün ve hafta sonu hariç); geçmiş kapanış üzerine yazılmaz, fark veri_log'a.
+-- ETF temettüsü: kaynak oranı (adjusted_close/close) değişince geçmiş adj_factor/adj_close aynı k ile çarpılır.
+declare r record; v_rows jsonb; v_son date; v_min date; v_k float8; v_kd float8; v_n int; v_top int := 0; v_hata int := 0; v_fnull boolean;
+begin
+  for r in select i.*, h.status_code st, h.content c, h.error_msg em from public.fiyat_ek_istek i
+           join net._http_response h on h.id=i.req and h.created >= i.at - interval '2 minutes' where i.durum='gonderildi' loop
+    if r.st is distinct from 200 or left(r.c,2) <> '[{' then
+      update public.fiyat_ek_istek set durum='hata', hata=coalesce(r.st::text,'')||' '||left(coalesce(r.em,r.c,''),150) where symbol_id=r.symbol_id;
+      v_hata := v_hata+1; continue;
+    end if;
+    select jsonb_agg(x) into v_rows from jsonb_array_elements(r.c::jsonb) x
+      where (x->>'date')::date < current_date and extract(isodow from (x->>'date')::date) < 6 and (x->>'close')::float8 > 0;
+    select max(date) into v_son from public.daily_bars where symbol_id=r.symbol_id;
+    v_fnull := (select adj_factor is null from public.daily_bars where symbol_id=r.symbol_id and date=v_son);
+
+    if r.exchange='US' then
+      select min(q.d), (array_agg(q.k order by q.d))[1], max(abs(q.k-1)) into v_min, v_k, v_kd from (
+        select b.date d, ((x->>'adjusted_close')::float8/(x->>'close')::float8)/coalesce(b.adj_factor, b.adj_close/b.close) k
+        from jsonb_array_elements(v_rows) x join public.daily_bars b on b.symbol_id=r.symbol_id and b.date=(x->>'date')::date) q;
+      if v_k is null or v_kd > 0.2 then
+        update public.fiyat_ek_istek set durum='kontrol', hata='oran değişimi '||coalesce(v_kd::text,'ölçülemedi')||' (split?)' where symbol_id=r.symbol_id;
+        insert into public.veri_log(at,kapsam,code,symbol_id,sorun,kanit,islem,durum) values(now(),'US ETF',r.code,r.symbol_id,'Düzeltme oranı büyük değişti (split olabilir)',jsonb_build_object('k',v_k,'max_sapma',v_kd),'Güncelleme durduruldu','kontrol');
+        v_hata := v_hata+1; continue;
+      end if;
+      if v_kd > 0.00005 then
+        update public.daily_bars b set adj_factor=b.adj_factor*v_k, adj_close=b.adj_close*v_k where b.symbol_id=r.symbol_id and b.date < v_min;
+        update public.daily_bars b set adj_factor=case when b.adj_factor is null then null else (x->>'adjusted_close')::float8/(x->>'close')::float8 end,
+               adj_close=b.close*(x->>'adjusted_close')::float8/(x->>'close')::float8
+          from jsonb_array_elements(v_rows) x where b.symbol_id=r.symbol_id and b.date=(x->>'date')::date;
+        insert into public.veri_log(at,kapsam,code,symbol_id,date,sorun,kanit,islem,gerekce,durum) values(now(),'US ETF',r.code,r.symbol_id,v_min,'Temettü: düzeltme oranı değişti',jsonb_build_object('k',v_k),'Geçmiş adj_factor/adj_close k ile çarpıldı','gece işi','tamam');
+      end if;
+    end if;
+
+    insert into public.veri_log(at,kapsam,code,symbol_id,date,sorun,kanit,islem,gerekce,durum)
+    select now(),'daily_bars ek',r.code,r.symbol_id,b.date,'EODHD geçmiş kapanış kayıttan farklı',jsonb_build_object('kayit',b.close,'eodhd',(x->>'close')::float8),'Üzerine yazılmadı','gece işi','kontrol'
+    from jsonb_array_elements(v_rows) x join public.daily_bars b on b.symbol_id=r.symbol_id and b.date=(x->>'date')::date
+    where abs(b.close/(x->>'close')::float8-1) > 0.002
+      and not exists (select 1 from public.veri_log l where l.kapsam='daily_bars ek' and l.symbol_id=r.symbol_id and l.date=b.date);
+
+    insert into public.daily_bars(symbol_id,date,open,high,low,close,adj_close,volume,split_factor,adj_factor,vol_factor)
+    select r.symbol_id,(x->>'date')::date,(x->>'open')::float8,(x->>'high')::float8,(x->>'low')::float8,(x->>'close')::float8,
+      case when r.exchange='US' then (x->>'adjusted_close')::float8 else (x->>'close')::float8 end,
+      coalesce((x->>'volume')::numeric,0)::bigint,
+      case when v_fnull then null else 1 end,
+      case when v_fnull then null when r.exchange='US' then (x->>'adjusted_close')::float8/(x->>'close')::float8 else 1 end,
+      case when v_fnull then null else 1 end
+    from jsonb_array_elements(v_rows) x where (x->>'date')::date > v_son
+    on conflict (symbol_id,date) do nothing;
+    get diagnostics v_n = row_count;
+
+    if r.exchange='FOREX' and v_n > 0 then
+      insert into public.veri_log(at,kapsam,code,symbol_id,date,sorun,kanit,islem,gerekce,durum)
+      select now(),'FX',r.code,r.symbol_id,q.date,'Tek günde %4 üstü hareket (kontrol edilecek)',jsonb_build_object('onceki',q.o,'kapanis',q.close),'Satır eklendi','gece işi','kontrol'
+      from (select b.date,b.close,lag(b.close) over(order by b.date) o from public.daily_bars b where b.symbol_id=r.symbol_id and b.date>=v_son) q
+      where q.date>v_son and abs(q.close/q.o-1)>0.04;
+    end if;
+    update public.symbols s set last_date=(select max(date) from public.daily_bars b where b.symbol_id=r.symbol_id) where s.id=r.symbol_id;
+    update public.fiyat_ek_istek set durum='bitti', yeni=v_n where symbol_id=r.symbol_id;
+    v_top := v_top+v_n;
+  end loop;
+  return jsonb_build_object('yeni',v_top,'sorun',v_hata);
+end $$;
+
+
+--
+-- Name: fiyat_ek_fire(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fiyat_ek_fire() RETURNS integer
+    LANGUAGE plpgsql
+    AS $$
+declare r record; v_key text; v_id bigint; v_n int := 0;
+begin
+  select value into v_key from public.runner_settings where key='eodhd_api_key';
+  for r in select i.symbol_id, i.code, i.exchange, (select max(b.date) from public.daily_bars b where b.symbol_id=i.symbol_id) son from public.fiyat_ek_istek i loop
+    v_id := net.http_get('https://eodhd.com/api/eod/'||r.code||'.'||r.exchange||'?from='||(least(r.son,current_date)-30)||'&fmt=json&api_token='||v_key, timeout_milliseconds := 60000);
+    update public.fiyat_ek_istek set req=v_id, at=now(), durum='gonderildi', yeni=null, hata=null where symbol_id=r.symbol_id;
+    v_n := v_n+1;
+  end loop;
+  return v_n;
 end $$;
 
 
@@ -5238,6 +5337,84 @@ begin return query execute format($q$
  with x as (%s), mm as (select avg(y) m, count(*) nn from x where y is not null), u as (select i, y - mm.m u from x, mm where y is not null),
  g as (select gs.l, sum(a.u*b.u) s from generate_series(0,%s) gs(l) cross join u a join u b on b.i = a.i - gs.l group by gs.l)
  select mm.nn, mm.m, mm.m / (sqrt((select sum(case when g.l=0 then g.s else 2*(1-g.l::float8/(%s+1))*g.s end) from g))/mm.nn) from mm$q$, p_sql, p_lag, p_lag); end $_$;
+
+
+--
+-- Name: ol_collect(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.ol_collect() RETURNS jsonb
+    LANGUAGE plpgsql
+    AS $$
+declare r record; o record; v_ok int := 0; v_tek int := 0; v_h int := 0; v_son date;
+begin
+  select max(date) into v_son from public.sh_sep where date > current_date - 10;  -- son işlem günü
+  for r in select i.*, h.status_code st, h.content c, h.error_msg em from public.opsiyon_leaps_istek i
+           join net._http_response h on h.id=i.req and h.created >= i.at - interval '2 minutes' where i.durum='gonderildi' loop
+    if r.st is distinct from 200 then
+      update public.opsiyon_leaps_istek set durum=case when r.deneme>=3 then 'hata' else 'bekliyor' end, hata=coalesce(r.st::text,'')||' '||left(coalesce(r.em,r.c,''),120) where permaticker=r.permaticker; v_h := v_h+1; continue;
+    end if;
+    select * into o from public.ol_ozet(r.c);
+    if o.durum='tamam' then
+      insert into public.opsiyon_leaps(permaticker,ticker,tier,opsiyon_var,en_uzak_vade,vade_sayisi,leaps_vade_sayisi,leaps_acik_pozisyon,veri_tarihi,kaynak_mesaj,alindi,durum)
+      values(r.permaticker,r.ticker,r.tier,case when o.opsiyon_var then true end,o.en_uzak_vade,nullif(o.vade_sayisi,0),case when o.opsiyon_var then o.leaps_vade_sayisi end,case when o.opsiyon_var then o.leaps_acik_pozisyon end,o.veri_tarihi,o.mesaj,now(),
+        case when not o.opsiyon_var then 'kaynakta_veri_yok' when o.veri_tarihi < v_son then 'eski_veri' when o.leaps_vade_sayisi > 0 then 'leaps_var' else 'leaps_yok' end)
+      on conflict (permaticker) do update set ticker=excluded.ticker,tier=excluded.tier,opsiyon_var=excluded.opsiyon_var,en_uzak_vade=excluded.en_uzak_vade,vade_sayisi=excluded.vade_sayisi,leaps_vade_sayisi=excluded.leaps_vade_sayisi,leaps_acik_pozisyon=excluded.leaps_acik_pozisyon,veri_tarihi=excluded.veri_tarihi,kaynak_mesaj=excluded.kaynak_mesaj,alindi=now(),durum=excluded.durum;
+      update public.opsiyon_leaps_istek set durum='bitti', hata=null where permaticker=r.permaticker; v_ok := v_ok+1;
+    else
+      update public.opsiyon_leaps_istek set durum=case when r.deneme>=3 or o.durum='hata' then 'hata' else 'bekliyor' end, hata=o.mesaj where permaticker=r.permaticker; v_tek := v_tek+1;
+    end if;
+  end loop;
+  return jsonb_build_object('bitti',v_ok,'tekrar_hata',v_tek,'http_hata',v_h,'kalan',(select count(*) from public.opsiyon_leaps_istek where durum in ('bekliyor','gonderildi')));
+end $$;
+
+
+--
+-- Name: ol_fire(integer); Type: PROCEDURE; Schema: public; Owner: -
+--
+
+CREATE PROCEDURE public.ol_fire(IN p_n integer DEFAULT 80)
+    LANGUAGE plpgsql
+    AS $$
+declare r record; v_key text; v_id bigint;
+begin
+  select value into v_key from public.runner_settings where key='av_key';
+  for r in select permaticker, ticker from public.opsiyon_leaps_istek where durum='bekliyor' order by permaticker limit p_n loop
+    v_id := net.http_get('https://www.alphavantage.co/query?function=HISTORICAL_OPTIONS&symbol='||replace(r.ticker,'.','-')||'&apikey='||v_key, timeout_milliseconds := 60000);
+    update public.opsiyon_leaps_istek set req=v_id, at=now(), durum='gonderildi', deneme=deneme+1 where permaticker=r.permaticker;
+    commit;
+    perform pg_sleep(1.05);
+  end loop;
+end $$;
+
+
+--
+-- Name: ol_ozet(text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.ol_ozet(p_content text) RETURNS TABLE(durum text, opsiyon_var boolean, en_uzak_vade date, vade_sayisi integer, leaps_vade_sayisi integer, leaps_acik_pozisyon bigint, veri_tarihi date, mesaj text)
+    LANGUAGE plpgsql IMMUTABLE
+    AS $$
+declare j jsonb; v_d date;
+begin
+  begin j := p_content::jsonb; exception when others then return query select 'hata', null::boolean, null::date, null::int, null::int, null::bigint, null::date, left(p_content,150); return; end;
+  if j ? 'Information' or j ? 'Note' or j ? 'Error Message' then
+    return query select 'tekrar', null::boolean, null::date, null::int, null::int, null::bigint, null::date, left(coalesce(j->>'Information', j->>'Note', j->>'Error Message'),150); return;
+  end if;
+  if jsonb_typeof(j->'data') = 'array' and jsonb_array_length(j->'data') > 0 then
+    select max((e->>'date')::date) into v_d from jsonb_array_elements(j->'data') e;
+    return query
+    select 'tamam', true, max((e->>'expiration')::date), count(distinct e->>'expiration')::int,
+           (count(distinct e->>'expiration') filter (where (e->>'expiration')::date > v_d + interval '12 months'))::int,
+           coalesce(sum(nullif(e->>'open_interest','')::numeric) filter (where (e->>'expiration')::date > v_d + interval '12 months'),0)::bigint,
+           v_d, left(j->>'message',150)
+    from jsonb_array_elements(j->'data') e;
+  elsif j ? 'message' then
+    return query select 'tamam', false, null::date, 0, 0, 0::bigint, null::date, left(j->>'message',150);
+  else
+    return query select 'hata', null::boolean, null::date, null::int, null::int, null::bigint, null::date, left(p_content,150);
+  end if;
+end $$;
 
 
 --
@@ -8021,6 +8198,97 @@ begin
   if not found then perform cron.unschedule('rv-scan2'); return; end if;
   begin perform rv_scan2(y); update rv_q2 set done=true, err=null where year=y;
   exception when others then update rv_q2 set done=true, err=sqlerrm where year=y; end;
+end $$;
+
+
+--
+-- Name: sb_baslat(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.sb_baslat() RETURNS integer
+    LANGUAGE plpgsql
+    AS $$
+declare v_n int;
+begin
+  insert into public.sirket_bilgi_istek(pazar,code,durum,deneme)
+  select 'US','*','bekliyor',0 union all select 'TR',code,'bekliyor',0 from public.sirket_bilgi where pazar='TR'
+  on conflict (pazar,code) do update set durum='bekliyor', deneme=0, hata=null, req=null;
+  get diagnostics v_n = row_count; return v_n;
+end $$;
+
+
+--
+-- Name: sb_collect(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.sb_collect() RETURNS jsonb
+    LANGUAGE plpgsql
+    AS $_$
+-- Yalnız piyasa_degeri yenilenir (ABD: Sharadar daily, milyon $ → $; TR: EODHD fundamentals, TL). Ad/sektör/endüstri DOKUNULMAZ (Efe'nin elle düzeltmeleri var).
+declare r record; v_us int := 0; v_tr int := 0; v_hata int := 0; v_n int; v_mc numeric; v_kalan int;
+begin
+  for r in select i.*, h.status_code st, h.content c, h.error_msg em from public.sirket_bilgi_istek i
+           join net._http_response h on h.id=i.req and h.created >= i.at - interval '2 minutes' where i.durum='gonderildi' loop
+    if r.pazar='US' then
+      if r.st = 200 and r.c like 'ticker,date,marketcap%' then
+        with d as (select split_part(l,',',1) ticker, nullif(split_part(l,',',3),'')::numeric*1e6 mc from regexp_split_to_table(r.c, E'\n') l where l ~ '^[A-Z]' and l not like 'ticker,%'),
+        m as (select s.code, d.mc from public.sirket_bilgi s
+              join lateral (select ticker from public.sh_tickers2 t where t.permaticker=s.permaticker order by (not isdelisted) desc limit 1) t on true
+              join d on d.ticker=t.ticker where s.pazar='US' and d.mc > 0)
+        select count(*) into v_n from m;
+        if v_n < 3000 then
+          update public.sirket_bilgi_istek set durum='hata', hata='eşleşen '||v_n||' (<3000), yazılmadı' where pazar='US' and code='*'; v_hata := v_hata+1; continue;
+        end if;
+        with d as (select split_part(l,',',1) ticker, nullif(split_part(l,',',3),'')::numeric*1e6 mc from regexp_split_to_table(r.c, E'\n') l where l ~ '^[A-Z]' and l not like 'ticker,%'),
+        m as (select s.code, d.mc from public.sirket_bilgi s
+              join lateral (select ticker from public.sh_tickers2 t where t.permaticker=s.permaticker order by (not isdelisted) desc limit 1) t on true
+              join d on d.ticker=t.ticker where s.pazar='US' and d.mc > 0)
+        update public.sirket_bilgi s set piyasa_degeri=m.mc, guncelleme=now() from m where s.pazar='US' and s.code=m.code;
+        get diagnostics v_us = row_count;
+        update public.sirket_bilgi_istek set durum='bitti', hata=null where pazar='US' and code='*';
+        insert into public.veri_log(at,kapsam,sorun,kanit,islem,gerekce,durum) values(now(),'sirket_bilgi','Haftalık piyasa değeri yenileme (ABD)',jsonb_build_object('guncellenen',v_us),'piyasa_degeri ← Sharadar daily','gece işi','tamam');
+      else
+        update public.sirket_bilgi_istek set durum=case when r.deneme>=3 then 'hata' else 'bekliyor' end, hata=coalesce(r.st::text,'')||' '||left(coalesce(r.em,r.c,''),120) where pazar='US' and code='*'; v_hata := v_hata+1;
+      end if;
+    else
+      if r.st = 200 and r.c ~ '^[0-9]+(\.[0-9]+)?$' and r.c::numeric > 0 then
+        update public.sirket_bilgi set piyasa_degeri=r.c::numeric, guncelleme=now() where pazar='TR' and code=r.code;
+        update public.sirket_bilgi_istek set durum='bitti', hata=null where pazar='TR' and code=r.code; v_tr := v_tr+1;
+      else
+        update public.sirket_bilgi_istek set durum=case when r.deneme>=3 or r.st in (200,404) then 'hata' else 'bekliyor' end, hata=coalesce(r.st::text,'')||' '||left(coalesce(r.em,r.c,''),120) where pazar='TR' and code=r.code; v_hata := v_hata+1;
+      end if;
+    end if;
+  end loop;
+  select count(*) into v_kalan from public.sirket_bilgi_istek where pazar='TR' and durum in ('bekliyor','gonderildi');
+  if v_tr > 0 and v_kalan = 0 then
+    insert into public.veri_log(at,kapsam,sorun,kanit,islem,gerekce,durum)
+    select now(),'sirket_bilgi','Haftalık piyasa değeri yenileme (BIST)',jsonb_build_object('bitti',count(*) filter(where durum='bitti'),'hata',count(*) filter(where durum='hata')),'piyasa_degeri ← EODHD fundamentals','gece işi','tamam' from public.sirket_bilgi_istek where pazar='TR';
+  end if;
+  return jsonb_build_object('us',v_us,'tr',v_tr,'sorun',v_hata,'tr_kalan',v_kalan);
+end $_$;
+
+
+--
+-- Name: sb_fire(integer); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.sb_fire(p_n integer DEFAULT 250) RETURNS integer
+    LANGUAGE plpgsql
+    AS $$
+declare r record; v_e text; v_s text; v_id bigint; v_n int := 0;
+begin
+  select value into v_e from public.runner_settings where key='eodhd_api_key';
+  select value into v_s from public.runner_settings where key='sharadar_key';
+  for r in select pazar, code from public.sirket_bilgi_istek where durum='bekliyor' order by pazar desc, code limit p_n for update skip locked loop
+    if r.pazar='US' then
+      v_id := net.http_get('https://api.sharadar.com/v1.0/data/daily?date='||(select max(date) from public.sh_sep where date > current_date-10)||'&fields=ticker,date,marketcap&limit=10000&api_key='||v_s, timeout_milliseconds := 120000);
+    else
+      v_id := net.http_get('https://eodhd.com/api/fundamentals/'||r.code||'.IS?filter=Highlights::MarketCapitalization&fmt=json&api_token='||v_e, timeout_milliseconds := 60000);
+    end if;
+    update public.sirket_bilgi_istek set req=v_id, at=now(), durum='gonderildi', deneme=deneme+1 where pazar=r.pazar and code=r.code;
+    v_n := v_n+1;
+  end loop;
+  return v_n;
 end $$;
 
 
@@ -13029,6 +13297,22 @@ CREATE SEQUENCE public.fh_raw_id_seq
 
 
 --
+-- Name: fiyat_ek_istek; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.fiyat_ek_istek (
+    symbol_id bigint NOT NULL,
+    code text NOT NULL,
+    exchange text NOT NULL,
+    req bigint,
+    at timestamp with time zone,
+    durum text,
+    yeni integer,
+    hata text
+);
+
+
+--
 -- Name: fund_snapshot; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -13661,6 +13945,63 @@ CREATE SEQUENCE public.news_events_id_seq
 
 
 --
+-- Name: opsiyon_leaps; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.opsiyon_leaps (
+    permaticker bigint NOT NULL,
+    ticker text NOT NULL,
+    tier text,
+    opsiyon_var boolean,
+    en_uzak_vade date,
+    vade_sayisi integer,
+    leaps_vade_sayisi integer,
+    leaps_acik_pozisyon bigint,
+    veri_tarihi date,
+    kaynak_mesaj text,
+    alindi timestamp with time zone DEFAULT now(),
+    durum text
+);
+
+
+--
+-- Name: TABLE opsiyon_leaps; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.opsiyon_leaps IS 'Small+micro evrende LEAPS taraması (kart tradelab#38). Kaynak Alpha Vantage HISTORICAL_OPTIONS (tarihsiz = son işlem günü, zincirin tamamı). LEAPS = vadesi veri_tarihi + 12 aydan uzak. leaps_acik_pozisyon = bu vadelerdeki call+put açık pozisyon toplamı.';
+
+
+--
+-- Name: COLUMN opsiyon_leaps.opsiyon_var; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.opsiyon_leaps.opsiyon_var IS 'true = zincir döndü; null = kaynakta veri yok (bilinmiyor)';
+
+
+--
+-- Name: COLUMN opsiyon_leaps.durum; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.opsiyon_leaps.durum IS 'leaps_var | leaps_yok (opsiyon var, 12 aydan uzun vade yok) | kaynakta_veri_yok (Alpha Vantage "Invalid/empty symbol"; opsiyonun olmadığını kanıtlamaz) | eski_veri (veri_tarihi son işlem gününden eski; ayrı sayılır)';
+
+
+--
+-- Name: opsiyon_leaps_istek; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.opsiyon_leaps_istek (
+    permaticker bigint NOT NULL,
+    ticker text NOT NULL,
+    tier text,
+    durum text DEFAULT 'bekliyor'::text,
+    req bigint,
+    at timestamp with time zone,
+    deneme integer DEFAULT 0,
+    hata text
+);
+
+
+--
 -- Name: product_cards_id_seq; Type: SEQUENCE; Schema: public; Owner: -
 --
 
@@ -14128,6 +14469,21 @@ CREATE TABLE public.sirket_bilgi (
 --
 
 COMMENT ON TABLE public.sirket_bilgi IS 'Şirket kimlik bilgisi: ad, GICS sektör/endüstri, piyasa değeri. Kaynak EODHD (ABD ve BIST için aynı sınıflama). Evren hisseleri. İlk dolum 21 Kasım 2026''da ATHunter''daki EODHD değerlerinden.';
+
+
+--
+-- Name: sirket_bilgi_istek; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.sirket_bilgi_istek (
+    pazar text NOT NULL,
+    code text NOT NULL,
+    req bigint,
+    at timestamp with time zone,
+    durum text,
+    deneme integer DEFAULT 0,
+    hata text
+);
 
 
 --
@@ -15035,6 +15391,14 @@ ALTER TABLE ONLY public.events
 
 
 --
+-- Name: fiyat_ek_istek fiyat_ek_istek_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.fiyat_ek_istek
+    ADD CONSTRAINT fiyat_ek_istek_pkey PRIMARY KEY (symbol_id);
+
+
+--
 -- Name: fund_snapshot fund_snapshot_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -15243,6 +15607,22 @@ ALTER TABLE ONLY public.ms_review
 
 
 --
+-- Name: opsiyon_leaps_istek opsiyon_leaps_istek_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.opsiyon_leaps_istek
+    ADD CONSTRAINT opsiyon_leaps_istek_pkey PRIMARY KEY (permaticker);
+
+
+--
+-- Name: opsiyon_leaps opsiyon_leaps_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.opsiyon_leaps
+    ADD CONSTRAINT opsiyon_leaps_pkey PRIMARY KEY (permaticker);
+
+
+--
 -- Name: runner_settings runner_settings_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -15384,6 +15764,14 @@ ALTER TABLE ONLY public.shares_history
 
 ALTER TABLE ONLY public.shares_sec
     ADD CONSTRAINT shares_sec_pkey PRIMARY KEY (cik, d, shares);
+
+
+--
+-- Name: sirket_bilgi_istek sirket_bilgi_istek_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.sirket_bilgi_istek
+    ADD CONSTRAINT sirket_bilgi_istek_pkey PRIMARY KEY (pazar, code);
 
 
 --
@@ -16118,6 +16506,12 @@ ALTER TABLE public.evds_istek ENABLE ROW LEVEL SECURITY;
 --
 
 ALTER TABLE public.events ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: fiyat_ek_istek; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.fiyat_ek_istek ENABLE ROW LEVEL SECURITY;
 
 --
 -- Name: fund_snapshot; Type: ROW SECURITY; Schema: public; Owner: -
@@ -17080,6 +17474,18 @@ ALTER TABLE public.ms_mret ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.ms_review ENABLE ROW LEVEL SECURITY;
 
 --
+-- Name: opsiyon_leaps; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.opsiyon_leaps ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: opsiyon_leaps_istek; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.opsiyon_leaps_istek ENABLE ROW LEVEL SECURITY;
+
+--
 -- Name: swing_splits read_auth; Type: POLICY; Schema: public; Owner: -
 --
 
@@ -17236,6 +17642,12 @@ ALTER TABLE public.shares_sec ENABLE ROW LEVEL SECURITY;
 --
 
 ALTER TABLE public.sirket_bilgi ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: sirket_bilgi_istek; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.sirket_bilgi_istek ENABLE ROW LEVEL SECURITY;
 
 --
 -- Name: sp500_match; Type: ROW SECURITY; Schema: public; Owner: -
