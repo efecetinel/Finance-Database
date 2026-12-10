@@ -5597,6 +5597,55 @@ end $$;
 
 
 --
+-- Name: pcr_collect(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.pcr_collect() RETURNS jsonb
+    LANGUAGE plpgsql
+    AS $_$
+declare r record; j jsonb; v_ok int := 0; v_tek int := 0; v_bos int := 0;
+begin
+  for r in select i.*, h.status_code st, h.content c, h.error_msg em from public.pcr_istek i
+           join net._http_response h on h.id=i.req and h.created >= i.at - interval '2 minutes' where i.durum='gonderildi' loop
+    begin
+      if r.st is distinct from 200 then raise exception 'HTTP %', r.st; end if;
+      j := r.c::jsonb;
+      if j->>'put_call_ratio_full_chain' ~ '^[0-9]+(\.[0-9]+)?$' and j->>'date' = r.tarih::text then
+        insert into public.macro_series(series_code,date,value) values('PCR_SPY', r.tarih, (j->>'put_call_ratio_full_chain')::numeric) on conflict (series_code,date) do nothing;
+        update public.pcr_istek set durum='bitti', hata=null where tarih=r.tarih; v_ok := v_ok+1;
+      elsif j ? 'Information' or j ? 'Note' then
+        update public.pcr_istek set durum=case when r.deneme>=5 then 'hata' else 'bekliyor' end, hata=left(coalesce(j->>'Information',j->>'Note'),150) where tarih=r.tarih; v_tek := v_tek+1;
+      else
+        update public.pcr_istek set durum='bos', hata=left(r.c,150) where tarih=r.tarih; v_bos := v_bos+1;
+      end if;
+    exception when others then
+      update public.pcr_istek set durum=case when r.deneme>=5 then 'hata' else 'bekliyor' end, hata=left(coalesce(r.em,sqlerrm),150) where tarih=r.tarih; v_tek := v_tek+1;
+    end;
+  end loop;
+  return jsonb_build_object('bitti',v_ok,'tekrar',v_tek,'bos',v_bos,'kalan',(select count(*) from public.pcr_istek where durum in ('bekliyor','gonderildi')));
+end $_$;
+
+
+--
+-- Name: pcr_fire(integer, numeric); Type: PROCEDURE; Schema: public; Owner: -
+--
+
+CREATE PROCEDURE public.pcr_fire(IN p_n integer DEFAULT 90, IN p_bekle numeric DEFAULT 1.05)
+    LANGUAGE plpgsql
+    AS $$
+declare r record; v_key text; v_id bigint;
+begin
+  select value into v_key from public.runner_settings where key='av_key';
+  for r in select tarih from public.pcr_istek where durum='bekliyor' order by hafta_sonu desc, tarih limit p_n loop
+    v_id := net.http_get('https://www.alphavantage.co/query?function=HISTORICAL_PUT_CALL_RATIO&symbol=SPY&date='||r.tarih||'&apikey='||v_key, timeout_milliseconds := 60000);
+    update public.pcr_istek set req=v_id, at=now(), durum='gonderildi', deneme=deneme+1 where tarih=r.tarih;
+    commit;
+    perform pg_sleep(p_bekle);
+  end loop;
+end $$;
+
+
+--
 -- Name: pe_cat_rvol_build(); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -14002,6 +14051,21 @@ CREATE TABLE public.opsiyon_leaps_istek (
 
 
 --
+-- Name: pcr_istek; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.pcr_istek (
+    tarih date NOT NULL,
+    hafta_sonu boolean,
+    req bigint,
+    at timestamp with time zone,
+    durum text DEFAULT 'bekliyor'::text,
+    deneme integer DEFAULT 0,
+    hata text
+);
+
+
+--
 -- Name: product_cards_id_seq; Type: SEQUENCE; Schema: public; Owner: -
 --
 
@@ -15620,6 +15684,14 @@ ALTER TABLE ONLY public.opsiyon_leaps_istek
 
 ALTER TABLE ONLY public.opsiyon_leaps
     ADD CONSTRAINT opsiyon_leaps_pkey PRIMARY KEY (permaticker);
+
+
+--
+-- Name: pcr_istek pcr_istek_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.pcr_istek
+    ADD CONSTRAINT pcr_istek_pkey PRIMARY KEY (tarih);
 
 
 --
@@ -17484,6 +17556,12 @@ ALTER TABLE public.opsiyon_leaps ENABLE ROW LEVEL SECURITY;
 --
 
 ALTER TABLE public.opsiyon_leaps_istek ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: pcr_istek; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.pcr_istek ENABLE ROW LEVEL SECURITY;
 
 --
 -- Name: swing_splits read_auth; Type: POLICY; Schema: public; Owner: -
