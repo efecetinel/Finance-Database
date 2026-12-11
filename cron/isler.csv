@@ -2,10 +2,11 @@ jobname,schedule,active,command
 abd-faiz-collect-1,35 14 * * 1-5,t,set statement_timeout=0; select public.abd_faiz_collect()
 abd-faiz-collect-2,50 14 * * 1-5,t,set statement_timeout=0; select public.abd_faiz_collect()
 abd-faiz-fire,30 14 * * 1-5,t,select public.abd_faiz_fire()
-bt-collect-1,45 21 * * 1-5,t,set statement_timeout=0; select public.bt_collect()
-bt-collect-2,55 21 * * 1-5,t,set statement_timeout=0; select public.bt_collect()
-bt-fire-2,50 21 * * 1-5,t,select public.bt_fire(5)
-bt-gece,40 21 * * 1-5,t,select public.bt_gece()
+bt-av-collect-1,25 4 * * 2-6,f,set statement_timeout=0; select public.bt_av_collect()
+bt-av-collect-2,30 4 * * 2-6,f,set statement_timeout=0; select public.bt_av_collect()
+bt-av-fire-1,21 4 * * 2-6,f,call public.bt_av_fire(170)
+bt-av-fire-2,26 4 * * 2-6,f,call public.bt_av_fire(170)
+bt-av-gece,20 4 * * 2-6,f,select public.bt_av_gece()
 evds-collect-1,5 13 * * 1-5,t,set statement_timeout=0; select public.evds_collect()
 evds-collect-2,15 13 * * 1-5,t,set statement_timeout=0; select public.evds_collect()
 evds-fire,0 13 * * 1-5,t,select public.evds_fire()
@@ -70,6 +71,14 @@ tr-gece-eod-2,32 19 * * 1-5,t,"select public.tr_gece_fire('eod',2)"
 tr-gece-split-0,33 19 * * 1-5,t,"select public.tr_gece_fire('splits',0)"
 tr-gece-split-1,34 19 * * 1-5,t,"select public.tr_gece_fire('splits',1)"
 tr-gece-split-2,35 19 * * 1-5,t,"select public.tr_gece_fire('splits',2)"
+tr-pd-baslat,30 7 * * 6,t,select public.tr_pd_baslat()
+tr-pd-collect-a,33-59/2 7 * * 6,t,set statement_timeout=0; select public.tr_pd_collect()
+tr-pd-collect-b,1-45/2 8 * * 6,t,set statement_timeout=0; select public.tr_pd_collect()
+tr-pd-fire-a,32-58/2 7 * * 6,t,"call public.tr_pd_fire(35, 3)"
+tr-pd-fire-b,0-30/2 8 * * 6,t,"call public.tr_pd_fire(35, 3)"
+vf-1-zaman-asimi-ac,25 20 11 12 *,t,alter role postgres set statement_timeout = '30min'
+vf-2-daily-bars,30 20 11 12 *,t,"vacuum (full, analyze) public.daily_bars"
+vf-3-zaman-asimi-geri,15 21 11 12 *,t,alter role postgres reset statement_timeout
 vix-collect-1,35 22 * * 1-5,t,select public.vix_collect()
 vix-collect-2,5 6 * * 2-6,t,select public.vix_collect()
 vix-fire-1,30 22 * * 1-5,t,select public.vix_fire()

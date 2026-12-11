@@ -872,6 +872,124 @@ end $$;
 
 
 --
+-- Name: bt_av_bam(text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.bt_av_bam(t text) RETURNS text
+    LANGUAGE sql IMMUTABLE
+    AS $$ select case when t ilike 'pre%' then 'BeforeMarket' when t ilike 'post%' then 'AfterMarket' end $$;
+
+
+--
+-- Name: bt_av_collect(integer); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.bt_av_collect(p_ceyrek integer DEFAULT 2) RETURNS jsonb
+    LANGUAGE plpgsql
+    AS $_$
+-- Dönem eşleme: aynı kodda ±20 gün içinde satır varsa o satır güncellenir (EODHD/AV dönem sonu farkı çift satır üretmesin).
+-- Takvim: yalnız sonucu yazılmamış (actual boş) satırlar güncellenir. Sonuç: son p_ceyrek çeyrek yazılır.
+declare r record; j jsonb; v_n int; v_tak int := 0; v_son int := 0; v_tek int := 0;
+begin
+  for r in select i.*, h.status_code st, h.content c, h.error_msg em from public.bilanco_takvim_av_istek i
+           join net._http_response h on h.id=i.req and h.created >= i.at - interval '2 minutes' where i.durum='gonderildi' loop
+    begin
+      if r.st is distinct from 200 then raise exception 'HTTP %', r.st; end if;
+      if r.tur='takvim' then
+        if r.c not like 'symbol,name,reportDate%' then raise exception '%', left(r.c,120); end if;
+        with c as (select split_part(l,',',1) sym, nullif(split_part(l,',',-5),'')::date rd, nullif(split_part(l,',',-4),'')::date fde,
+                          nullif(split_part(l,',',-3),'')::numeric est, nullif(split_part(l,',',-2),'') cur, nullif(replace(split_part(l,',',-1),E'\r',''),'') tod
+                   from regexp_split_to_table(r.c, E'\n') l where l !~ '^symbol,' and length(l) > 5),
+        m as (select distinct on (k.kod, c.fde) k.kod, k.permaticker, c.* from c join public.bt_kod() k on k.kod = replace(c.sym,'.','-')||'.US' and k.son is null
+              where c.rd is not null and c.fde is not null order by k.kod, c.fde, c.rd),
+        t as (select m.*, coalesce((select b.donem from public.bilanco_takvim b where b.kod=m.kod and abs(b.donem-m.fde)<=45 order by abs(b.donem-m.fde) limit 1), m.fde) donem from m),
+        up as (insert into public.bilanco_takvim as b(kod,donem,permaticker,report_date,before_after_market,currency,estimate,kaynak)
+               select distinct on (kod,donem) kod,donem,permaticker,rd,public.bt_av_bam(tod),cur,est,'AV' from t order by kod,donem,rd
+               on conflict (kod,donem) do update set report_date=excluded.report_date,
+                  before_after_market=coalesce(excluded.before_after_market,b.before_after_market), estimate=coalesce(excluded.estimate,b.estimate),
+                  kaynak='AV', guncellendi=now()
+               where b.actual is null and (b.report_date, coalesce(b.estimate,-99999), coalesce(b.before_after_market,'')) is distinct from
+                     (excluded.report_date, coalesce(excluded.estimate,b.estimate,-99999), coalesce(excluded.before_after_market,b.before_after_market,''))
+               returning 1)
+        select count(*) into v_n from up;
+        v_tak := v_tak + v_n;
+      else
+        j := r.c::jsonb;
+        if j ? 'Information' or j ? 'Note' then
+          update public.bilanco_takvim_av_istek set durum=case when r.deneme>=4 then 'hata' else 'bekliyor' end, hata=left(coalesce(j->>'Information',j->>'Note'),120) where id=r.id;
+          v_tek := v_tek+1; continue;
+        end if;
+        if jsonb_typeof(j->'quarterlyEarnings') is distinct from 'array' then raise exception 'çeyrek verisi yok: %', left(r.c,100); end if;
+        with q as (select (e->>'fiscalDateEnding')::date fde, nullif(e->>'reportedDate','None')::date rd,
+                          case when e->>'reportedEPS' ~ '^-?[0-9.]+$' then (e->>'reportedEPS')::numeric end act,
+                          case when e->>'estimatedEPS' ~ '^-?[0-9.]+$' then (e->>'estimatedEPS')::numeric end est,
+                          case when e->>'surprise' ~ '^-?[0-9.]+$' then (e->>'surprise')::numeric end dif,
+                          case when e->>'surprisePercentage' ~ '^-?[0-9.]+$' then (e->>'surprisePercentage')::numeric end pct,
+                          e->>'reportTime' tod
+                   from jsonb_array_elements(j->'quarterlyEarnings') with ordinality t(e,o) where o <= p_ceyrek),
+        t as (select q.*, coalesce((select b.donem from public.bilanco_takvim b where b.kod=r.kod and abs(b.donem-q.fde)<=45 order by abs(b.donem-q.fde) limit 1), q.fde) donem from q where q.rd is not null and q.act is not null),
+        up as (insert into public.bilanco_takvim as b(kod,donem,permaticker,report_date,before_after_market,currency,actual,estimate,difference,percent,kaynak)
+               select distinct on (donem) r.kod,donem,r.permaticker,rd,public.bt_av_bam(tod),'USD',act,est,dif,pct,'AV' from t order by donem, rd desc
+               on conflict (kod,donem) do update set report_date=excluded.report_date, before_after_market=coalesce(excluded.before_after_market,b.before_after_market),
+                  actual=excluded.actual, estimate=coalesce(excluded.estimate,b.estimate), difference=excluded.difference, percent=excluded.percent, kaynak='AV', guncellendi=now()
+               where (b.report_date,b.actual,coalesce(b.estimate,-99999)) is distinct from (excluded.report_date,excluded.actual,coalesce(excluded.estimate,b.estimate,-99999))
+               returning 1)
+        select count(*) into v_n from up;
+        v_son := v_son + v_n;
+      end if;
+      update public.bilanco_takvim_av_istek set durum='tamam', satir=v_n, hata=null where id=r.id;
+    exception when others then
+      update public.bilanco_takvim_av_istek set durum=case when r.deneme>=4 then 'hata' else 'bekliyor' end, hata=left(coalesce(r.em,sqlerrm),200) where id=r.id;
+      v_tek := v_tek+1;
+    end;
+  end loop;
+  return jsonb_build_object('takvim_satir',v_tak,'sonuc_satir',v_son,'tekrar',v_tek,'kalan',(select count(*) from public.bilanco_takvim_av_istek where durum in ('bekliyor','gonderildi')));
+end $_$;
+
+
+--
+-- Name: bt_av_fire(integer, numeric); Type: PROCEDURE; Schema: public; Owner: -
+--
+
+CREATE PROCEDURE public.bt_av_fire(IN p_n integer DEFAULT 170, IN p_bekle numeric DEFAULT 0.55)
+    LANGUAGE plpgsql
+    AS $$
+declare r record; v_key text; v_id bigint;
+begin
+  select value into v_key from public.runner_settings where key='av_key';
+  for r in select id, tur, sym from public.bilanco_takvim_av_istek where durum='bekliyor' order by (tur='takvim') desc, id limit p_n loop
+    v_id := net.http_get('https://www.alphavantage.co/query?function='||case when r.tur='takvim' then 'EARNINGS_CALENDAR&horizon=3month' else 'EARNINGS&symbol='||r.sym end||'&apikey='||v_key, timeout_milliseconds := 60000);
+    update public.bilanco_takvim_av_istek set req=v_id, at=now(), durum='gonderildi', deneme=deneme+1 where id=r.id;
+    commit;
+    perform pg_sleep(p_bekle);
+  end loop;
+end $$;
+
+
+--
+-- Name: bt_av_gece(integer); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.bt_av_gece(p_max integer DEFAULT 300) RETURNS integer
+    LANGUAGE plpgsql
+    AS $$
+-- Kuyruk: 1 takvim isteği + yakın zamanda bilançosu olup sonucu henüz yazılmamış hisseler (sonuç isteği).
+declare v_n int;
+begin
+  insert into public.bilanco_takvim_av_istek(tur) values('takvim');
+  insert into public.bilanco_takvim_av_istek(tur,kod,permaticker,sym)
+  select 'sonuc', q.kod, q.permaticker, split_part(q.kod,'.US',1) from (
+    select distinct on (b.kod) b.kod, b.permaticker, b.report_date from public.bilanco_takvim b
+    where b.kod like '%.US' and b.actual is null and b.report_date between current_date - 30 and current_date
+      and exists (select 1 from public.bt_kod() k where k.kod=b.kod and k.son is null)
+    order by b.kod, b.report_date desc) q
+  order by q.report_date desc limit p_max;
+  get diagnostics v_n = row_count;
+  return v_n + 1;
+end $$;
+
+
+--
 -- Name: bt_collect(); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -1274,93 +1392,6 @@ begin
   get diagnostics n = row_count;
   if n = 0 and not exists (select 1 from cik_lu where not done) then perform cron.unschedule('cik-lu'); end if;
   return n;
-end $$;
-
-
---
--- Name: jobs_id_seq; Type: SEQUENCE; Schema: public; Owner: -
---
-
-CREATE SEQUENCE public.jobs_id_seq
-    START WITH 1
-    INCREMENT BY 1
-    NO MINVALUE
-    NO MAXVALUE
-    CACHE 1;
-
-
-SET default_tablespace = '';
-
-SET default_table_access_method = heap;
-
---
--- Name: jobs; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.jobs (
-    id bigint DEFAULT nextval('public.jobs_id_seq'::regclass) NOT NULL,
-    kind text NOT NULL,
-    params jsonb DEFAULT '{}'::jsonb NOT NULL,
-    status text DEFAULT 'bekliyor'::text NOT NULL,
-    progress real DEFAULT 0,
-    error text,
-    created_at timestamp with time zone DEFAULT now() NOT NULL,
-    started_at timestamp with time zone,
-    finished_at timestamp with time zone,
-    CONSTRAINT jobs_status_check CHECK ((status = ANY (ARRAY['bekliyor'::text, 'çalışıyor'::text, 'bitti'::text, 'hata'::text])))
-);
-
-
---
--- Name: claim_job(); Type: FUNCTION; Schema: public; Owner: -
---
-
-CREATE FUNCTION public.claim_job() RETURNS SETOF public.jobs
-    LANGUAGE plpgsql SECURITY DEFINER
-    SET search_path TO 'public'
-    AS $$
-BEGIN
-  UPDATE jobs SET status = 'bekliyor', started_at = NULL
-   WHERE status = 'çalışıyor' AND started_at < now() - interval '10 minutes';
-  RETURN QUERY
-  UPDATE jobs SET status = 'çalışıyor', started_at = now(), error = NULL
-   WHERE id = (SELECT id FROM jobs WHERE status = 'bekliyor' ORDER BY id
-               FOR UPDATE SKIP LOCKED LIMIT 1)
-  RETURNING *;
-END $$;
-
-
---
--- Name: claim_jobs(text, integer); Type: FUNCTION; Schema: public; Owner: -
---
-
-CREATE FUNCTION public.claim_jobs(p_kind text, p_n integer) RETURNS SETOF public.jobs
-    LANGUAGE plpgsql SECURITY DEFINER
-    SET search_path TO 'public'
-    AS $$
-begin
-  update jobs set status='bekliyor', started_at=null where status='çalışıyor' and started_at < now() - interval '10 minutes';
-  return query
-  update jobs set status='çalışıyor', started_at=now(), error=null
-   where id in (select id from jobs where status='bekliyor' and kind=p_kind order by id for update skip locked limit p_n)
-  returning *;
-end $$;
-
-
---
--- Name: claim_other_job(text[]); Type: FUNCTION; Schema: public; Owner: -
---
-
-CREATE FUNCTION public.claim_other_job(p_skip text[]) RETURNS SETOF public.jobs
-    LANGUAGE plpgsql SECURITY DEFINER
-    SET search_path TO 'public'
-    AS $$
-begin
-  update jobs set status='bekliyor', started_at=null where status='çalışıyor' and started_at < now() - interval '10 minutes';
-  return query
-  update jobs set status='çalışıyor', started_at=now(), error=null
-   where id = (select id from jobs where status='bekliyor' and kind <> all(p_skip) order by id for update skip locked limit 1)
-  returning *;
 end $$;
 
 
@@ -8257,10 +8288,10 @@ end $$;
 CREATE FUNCTION public.sb_baslat() RETURNS integer
     LANGUAGE plpgsql
     AS $$
+-- 11 Aralık 2026: EODHD EOD+Intraday paketinde fundamentals yok (403) → BIST piyasa değeri EODHD'den çekilmez; yalnız ABD (Sharadar) kuyruğa girer.
 declare v_n int;
 begin
-  insert into public.sirket_bilgi_istek(pazar,code,durum,deneme)
-  select 'US','*','bekliyor',0 union all select 'TR',code,'bekliyor',0 from public.sirket_bilgi where pazar='TR'
+  insert into public.sirket_bilgi_istek(pazar,code,durum,deneme) values('US','*','bekliyor',0)
   on conflict (pazar,code) do update set durum='bekliyor', deneme=0, hata=null, req=null;
   get diagnostics v_n = row_count; return v_n;
 end $$;
@@ -12451,6 +12482,80 @@ end $$;
 
 
 --
+-- Name: tr_pd_baslat(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.tr_pd_baslat() RETURNS integer
+    LANGUAGE plpgsql
+    AS $$
+declare v_n int;
+begin
+  insert into public.tr_pd_istek(code,durum,deneme) select code,'bekliyor',0 from public.sirket_bilgi where pazar='TR'
+  on conflict (code) do update set durum='bekliyor', deneme=0, hata=null, req=null, veri_tarihi=null;
+  get diagnostics v_n = row_count; return v_n;
+end $$;
+
+
+--
+-- Name: tr_pd_collect(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.tr_pd_collect() RETURNS jsonb
+    LANGUAGE plpgsql
+    AS $$
+-- BIST piyasa değeri: İş Yatırım HisseTekil (PD alanı, TL). sirket_bilgi.piyasa_degeri = son günün PD'si; günlük satırlar tr_isy'ye de eklenir.
+declare r record; v_pd numeric; v_d date; v_ok int := 0; v_h int := 0; v_buyuk int := 0; v_eski numeric; v_kalan int;
+begin
+  for r in select i.*, h.status_code st, h.content c, h.error_msg em from public.tr_pd_istek i
+           join net._http_response h on h.id=i.req and h.created >= i.at - interval '2 minutes' where i.durum='gonderildi' loop
+    begin
+      if r.st is distinct from 200 or left(r.c,1) <> '{' then raise exception 'HTTP % %', r.st, left(coalesce(r.c,''),60); end if;
+      insert into public.tr_isy(code, date, close, high, low, aof, vol_tl, adj_close, sermaye, pd, usdtry)
+      select r.code, to_date(x->>'HGDG_TARIH','DD-MM-YYYY'), (x->>'HG_KAPANIS')::float8, (x->>'HG_MAX')::float8, (x->>'HG_MIN')::float8, (x->>'HG_AOF')::float8,
+             (x->>'HG_HACIM')::float8, (x->>'HGDG_KAPANIS')::float8, (x->>'SERMAYE')::float8, (x->>'PD')::float8, (x->>'DD_DEGER')::float8
+      from jsonb_array_elements(coalesce(r.c::jsonb->'value','[]'::jsonb)) x on conflict do nothing;
+      select (x->>'PD')::numeric, to_date(x->>'HGDG_TARIH','DD-MM-YYYY') into v_pd, v_d
+      from jsonb_array_elements(coalesce(r.c::jsonb->'value','[]'::jsonb)) x where (x->>'PD')::numeric > 0
+      order by to_date(x->>'HGDG_TARIH','DD-MM-YYYY') desc limit 1;
+      if v_pd is null then
+        update public.tr_pd_istek set durum='bos', hata='son 10 günde veri yok' where code=r.code; v_h := v_h+1; continue;
+      end if;
+      select piyasa_degeri into v_eski from public.sirket_bilgi where pazar='TR' and code=r.code;
+      if v_eski > 0 and (v_pd/v_eski > 2 or v_pd/v_eski < 0.5) then v_buyuk := v_buyuk+1; end if;
+      update public.sirket_bilgi set piyasa_degeri=v_pd, guncelleme=now() where pazar='TR' and code=r.code;
+      update public.tr_pd_istek set durum='bitti', veri_tarihi=v_d, hata=null where code=r.code; v_ok := v_ok+1;
+    exception when others then
+      update public.tr_pd_istek set durum=case when r.deneme>=3 then 'hata' else 'bekliyor' end, hata=left(coalesce(r.em,sqlerrm),150) where code=r.code; v_h := v_h+1;
+    end;
+  end loop;
+  select count(*) into v_kalan from public.tr_pd_istek where durum in ('bekliyor','gonderildi');
+  if v_ok > 0 and v_kalan = 0 then
+    insert into public.veri_log(at,kapsam,sorun,kanit,islem,gerekce,durum)
+    select now(),'sirket_bilgi','Haftalık piyasa değeri yenileme (BIST)',jsonb_build_object('bitti',count(*) filter(where durum='bitti'),'bos',count(*) filter(where durum='bos'),'hata',count(*) filter(where durum='hata'),'iki_kattan_fazla_degisen_son_tur',v_buyuk),'piyasa_degeri ← İş Yatırım HisseTekil PD','gece işi','tamam' from public.tr_pd_istek;
+  end if;
+  return jsonb_build_object('bitti',v_ok,'sorun',v_h,'buyuk_degisim',v_buyuk,'kalan',v_kalan);
+end $$;
+
+
+--
+-- Name: tr_pd_fire(integer, numeric); Type: PROCEDURE; Schema: public; Owner: -
+--
+
+CREATE PROCEDURE public.tr_pd_fire(IN p_n integer DEFAULT 320, IN p_bekle numeric DEFAULT 0.3)
+    LANGUAGE plpgsql
+    AS $$
+declare r record; v_id bigint;
+begin
+  for r in select code from public.tr_pd_istek where durum='bekliyor' order by code limit p_n loop
+    v_id := net.http_get('https://www.isyatirim.com.tr/_layouts/15/Isyatirim.Website/Common/Data.aspx/HisseTekil?hisse='||r.code||'&startdate='||to_char(current_date-10,'DD-MM-YYYY')||'&enddate='||to_char(current_date,'DD-MM-YYYY'), timeout_milliseconds := 60000);
+    update public.tr_pd_istek set req=v_id, at=now(), durum='gonderildi', deneme=deneme+1 where code=r.code;
+    commit;
+    perform pg_sleep(p_bekle);
+  end loop;
+end $$;
+
+
+--
 -- Name: trim_dead(bigint); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -12921,6 +13026,10 @@ begin
 end $$;
 
 
+SET default_tablespace = '';
+
+SET default_table_access_method = heap;
+
 --
 -- Name: abd_faiz_istek; Type: TABLE; Schema: public; Owner: -
 --
@@ -12999,7 +13108,8 @@ CREATE TABLE public.bilanco_takvim (
     difference numeric,
     percent numeric,
     ilk_alindi timestamp with time zone DEFAULT now() NOT NULL,
-    guncellendi timestamp with time zone DEFAULT now() NOT NULL
+    guncellendi timestamp with time zone DEFAULT now() NOT NULL,
+    kaynak text
 );
 
 
@@ -13008,6 +13118,52 @@ CREATE TABLE public.bilanco_takvim (
 --
 
 COMMENT ON TABLE public.bilanco_takvim IS 'EODHD earnings calendar (calendar/earnings). kod = EODHD kodu, donem = mali dönem sonu (EODHD date). permaticker: sh_tickers2 eşlemesi + fiyat ömrü filtresi. 3 Aralık 2026.';
+
+
+--
+-- Name: COLUMN bilanco_takvim.kaynak; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.bilanco_takvim.kaynak IS 'EODHD (10 Aralık 2026''ya kadar; null = EODHD) | AV (Alpha Vantage, 11 Aralık 2026''dan itibaren)';
+
+
+--
+-- Name: bilanco_takvim_av_istek; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.bilanco_takvim_av_istek (
+    id bigint NOT NULL,
+    tur text NOT NULL,
+    kod text,
+    permaticker bigint,
+    sym text,
+    req bigint,
+    at timestamp with time zone,
+    durum text DEFAULT 'bekliyor'::text,
+    deneme integer DEFAULT 0,
+    satir integer,
+    hata text,
+    olusturuldu timestamp with time zone DEFAULT now()
+);
+
+
+--
+-- Name: bilanco_takvim_av_istek_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.bilanco_takvim_av_istek_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: bilanco_takvim_av_istek_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.bilanco_takvim_av_istek_id_seq OWNED BY public.bilanco_takvim_av_istek.id;
 
 
 --
@@ -13170,22 +13326,6 @@ CREATE SEQUENCE public.data_loads_id_seq
 
 
 --
--- Name: data_loads; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.data_loads (
-    id bigint DEFAULT nextval('public.data_loads_id_seq'::regclass) NOT NULL,
-    symbol_id bigint,
-    table_name text NOT NULL,
-    date_from date,
-    date_to date,
-    row_count bigint,
-    loaded_at timestamp with time zone DEFAULT now() NOT NULL,
-    source text
-);
-
-
---
 -- Name: dq_flags_id_seq; Type: SEQUENCE; Schema: public; Owner: -
 --
 
@@ -13195,22 +13335,6 @@ CREATE SEQUENCE public.dq_flags_id_seq
     NO MINVALUE
     NO MAXVALUE
     CACHE 1;
-
-
---
--- Name: dq_flags; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.dq_flags (
-    id bigint DEFAULT nextval('public.dq_flags_id_seq'::regclass) NOT NULL,
-    symbol_id integer NOT NULL,
-    date_from date NOT NULL,
-    date_to date NOT NULL,
-    rule text NOT NULL,
-    severity text NOT NULL,
-    note text NOT NULL,
-    CONSTRAINT dq_flags_severity_check CHECK ((severity = ANY (ARRAY['uyarı'::text, 'şüpheli'::text])))
-);
 
 
 --
@@ -13251,20 +13375,6 @@ CREATE SEQUENCE public.eodhd_list_blob_id_seq
     NO MINVALUE
     NO MAXVALUE
     CACHE 1;
-
-
---
--- Name: eodhd_list_blob; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.eodhd_list_blob (
-    id bigint DEFAULT nextval('public.eodhd_list_blob_id_seq'::regclass) NOT NULL,
-    exchange text,
-    active jsonb,
-    delisted jsonb,
-    loaded_at timestamp with time zone DEFAULT now(),
-    parsed boolean DEFAULT false
-);
 
 
 --
@@ -13584,6 +13694,18 @@ COMMENT ON TABLE public.ipo_nasdaq IS 'Nasdaq IPO takvimi (api.nasdaq.com/api/ip
 
 
 --
+-- Name: jobs_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.jobs_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
 -- Name: kazanc_8k; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -13837,17 +13959,6 @@ CREATE TABLE public.lm_sozluk (
 
 
 --
--- Name: load_batches; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.load_batches (
-    symbol_id bigint NOT NULL,
-    batch integer NOT NULL,
-    processed_at timestamp with time zone
-);
-
-
---
 -- Name: macro_series; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -13946,21 +14057,6 @@ CREATE TABLE public.ms_exclude_y (
 CREATE TABLE public.ms_manual_excl (
     code text NOT NULL,
     reason text
-);
-
-
---
--- Name: ms_mret; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.ms_mret (
-    year integer,
-    tier text,
-    symbol_id bigint,
-    m date,
-    p double precision,
-    last_d date,
-    r double precision
 );
 
 
@@ -14137,30 +14233,6 @@ CREATE SEQUENCE public.samples_id_seq
 
 
 --
--- Name: samples; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.samples (
-    id bigint DEFAULT nextval('public.samples_id_seq'::regclass) NOT NULL,
-    test_id bigint NOT NULL,
-    symbol_id bigint NOT NULL,
-    entry_date date,
-    entry_ts timestamp with time zone,
-    group_label text,
-    ret_20 real,
-    ret_60 real,
-    mkt_ret_20 real,
-    mkt_ret_60 real,
-    avg_range_60 real,
-    score_20 real,
-    score_60 real,
-    size_bucket text,
-    extra jsonb DEFAULT '{}'::jsonb NOT NULL,
-    CONSTRAINT samples_size_bucket_check CHECK ((size_bucket = ANY (ARRAY['küçük'::text, 'orta'::text, 'büyük'::text])))
-);
-
-
---
 -- Name: sec_public_float; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -14300,17 +14372,6 @@ CREATE TABLE public.sh_flags (
 
 
 --
--- Name: sh_flags_q; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.sh_flags_q (
-    y integer NOT NULL,
-    done boolean DEFAULT false,
-    n integer
-);
-
-
---
 -- Name: sh_fund; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -14333,15 +14394,6 @@ CREATE TABLE public.sh_fund (
     ncfcommon numeric,
     marketcap numeric,
     price numeric
-);
-
-
---
--- Name: sh_fund_done; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.sh_fund_done (
-    k text NOT NULL
 );
 
 
@@ -14720,17 +14772,6 @@ CREATE SEQUENCE public.swing_rule_sets_id_seq
 
 
 --
--- Name: swing_splits; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.swing_splits (
-    symbol_id bigint NOT NULL,
-    split_date date NOT NULL,
-    ratio numeric
-);
-
-
---
 -- Name: symbol_stats; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -14775,70 +14816,6 @@ CREATE TABLE public.tl_mevduat_endeks (
 --
 
 COMMENT ON TABLE public.tl_mevduat_endeks IS 'TL mevduat (3 aya kadar, EVDS TP.TRY.MT02) net getiri endeksi, 2002-01-04=100. faiz = tarihten önceki son haftalık değer; getiri = (1+faiz×(1−stopaj)×91/365)^(gün/91)−1 (3 aylık vade dönüşü); 2010+ BIST işlem günleri, öncesi hafta içi.';
-
-
---
--- Name: tl_mevduat_endeks_gunluk_yedek; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.tl_mevduat_endeks_gunluk_yedek (
-    tarih date,
-    faiz numeric,
-    stopaj numeric,
-    net_gunluk_getiri numeric,
-    endeks numeric
-);
-
-
---
--- Name: TABLE tl_mevduat_endeks_gunluk_yedek; Type: COMMENT; Schema: public; Owner: -
---
-
-COMMENT ON TABLE public.tl_mevduat_endeks_gunluk_yedek IS 'tl_mevduat_endeks eski hali (günlük zincirleme), 3 Aralık 2026 yedeği';
-
-
---
--- Name: tr_atr_rma; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.tr_atr_rma (
-    symbol_id bigint NOT NULL,
-    date date NOT NULL,
-    atr double precision
-);
-
-
---
--- Name: tr_atrx; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.tr_atrx (
-    symbol_id bigint,
-    code text,
-    date date,
-    c double precision,
-    ma50 double precision,
-    atr14 double precision,
-    mult double precision,
-    mult2 double precision,
-    atr_rma double precision,
-    mult3 double precision,
-    mult_h double precision
-);
-
-
---
--- Name: tr_cap_q; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.tr_cap_q (
-    code text NOT NULL,
-    rid bigint,
-    done boolean DEFAULT false,
-    tries integer DEFAULT 0,
-    sc integer,
-    nrows integer
-);
 
 
 --
@@ -15049,18 +15026,6 @@ CREATE TABLE public.tr_jumps (
 
 
 --
--- Name: tr_lock; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.tr_lock (
-    symbol_id bigint,
-    date date,
-    lu boolean,
-    lk boolean
-);
-
-
---
 -- Name: tr_manip_excl; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -15099,15 +15064,17 @@ CREATE TABLE public.tr_master (
 
 
 --
--- Name: tr_mh; Type: TABLE; Schema: public; Owner: -
+-- Name: tr_pd_istek; Type: TABLE; Schema: public; Owner: -
 --
 
-CREATE TABLE public.tr_mh (
-    symbol_id bigint NOT NULL,
-    date date NOT NULL,
-    h double precision,
-    l double precision,
-    mult_h double precision
+CREATE TABLE public.tr_pd_istek (
+    code text NOT NULL,
+    req bigint,
+    at timestamp with time zone,
+    durum text DEFAULT 'bekliyor'::text,
+    deneme integer DEFAULT 0,
+    veri_tarihi date,
+    hata text
 );
 
 
@@ -15175,40 +15142,6 @@ CREATE TABLE public.universe_ms2 (
     tier text,
     rk integer,
     cikis date
-);
-
-
---
--- Name: us_chk_m; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.us_chk_m (
-    tier text,
-    date date,
-    ew double precision,
-    n bigint
-);
-
-
---
--- Name: us_me; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.us_me (
-    permaticker bigint,
-    date date,
-    closeadj double precision
-);
-
-
---
--- Name: us_old_del_q; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.us_old_del_q (
-    symbol_id bigint NOT NULL,
-    done boolean DEFAULT false,
-    n integer
 );
 
 
@@ -15329,6 +15262,13 @@ ALTER TABLE ONLY public.abd_faiz_istek ALTER COLUMN id SET DEFAULT nextval('publ
 
 
 --
+-- Name: bilanco_takvim_av_istek id; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bilanco_takvim_av_istek ALTER COLUMN id SET DEFAULT nextval('public.bilanco_takvim_av_istek_id_seq'::regclass);
+
+
+--
 -- Name: bilanco_takvim_istek id; Type: DEFAULT; Schema: public; Owner: -
 --
 
@@ -15348,6 +15288,14 @@ ALTER TABLE ONLY public.veri_log ALTER COLUMN id SET DEFAULT nextval('public.ver
 
 ALTER TABLE ONLY public.abd_faiz_istek
     ADD CONSTRAINT abd_faiz_istek_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: bilanco_takvim_av_istek bilanco_takvim_av_istek_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bilanco_takvim_av_istek
+    ADD CONSTRAINT bilanco_takvim_av_istek_pkey PRIMARY KEY (id);
 
 
 --
@@ -15404,30 +15352,6 @@ ALTER TABLE ONLY public.corp_splits
 
 ALTER TABLE ONLY public.daily_bars
     ADD CONSTRAINT daily_bars_pkey PRIMARY KEY (symbol_id, date);
-
-
---
--- Name: data_loads data_loads_pkey; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.data_loads
-    ADD CONSTRAINT data_loads_pkey PRIMARY KEY (id);
-
-
---
--- Name: dq_flags dq_flags_pkey; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.dq_flags
-    ADD CONSTRAINT dq_flags_pkey PRIMARY KEY (id);
-
-
---
--- Name: eodhd_list_blob eodhd_list_blob_pkey; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.eodhd_list_blob
-    ADD CONSTRAINT eodhd_list_blob_pkey PRIMARY KEY (id);
 
 
 --
@@ -15519,14 +15443,6 @@ ALTER TABLE ONLY public.ipo
 
 
 --
--- Name: jobs jobs_pkey; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.jobs
-    ADD CONSTRAINT jobs_pkey PRIMARY KEY (id);
-
-
---
 -- Name: kazanc_8k kazanc_8k_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -15588,14 +15504,6 @@ ALTER TABLE ONLY public.kazanc_istek
 
 ALTER TABLE ONLY public.lm_sozluk
     ADD CONSTRAINT lm_sozluk_pkey PRIMARY KEY (kelime);
-
-
---
--- Name: load_batches load_batches_pkey; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.load_batches
-    ADD CONSTRAINT load_batches_pkey PRIMARY KEY (symbol_id);
 
 
 --
@@ -15703,14 +15611,6 @@ ALTER TABLE ONLY public.runner_settings
 
 
 --
--- Name: samples samples_pkey; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.samples
-    ADD CONSTRAINT samples_pkey PRIMARY KEY (id);
-
-
---
 -- Name: sec_public_float sec_public_float_cik_accn_end_date_key; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -15764,22 +15664,6 @@ ALTER TABLE ONLY public.sh_ea
 
 ALTER TABLE ONLY public.sh_flags
     ADD CONSTRAINT sh_flags_pkey PRIMARY KEY (permaticker, date);
-
-
---
--- Name: sh_flags_q sh_flags_q_pkey; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.sh_flags_q
-    ADD CONSTRAINT sh_flags_q_pkey PRIMARY KEY (y);
-
-
---
--- Name: sh_fund_done sh_fund_done_pkey; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.sh_fund_done
-    ADD CONSTRAINT sh_fund_done_pkey PRIMARY KEY (k);
 
 
 --
@@ -15879,14 +15763,6 @@ ALTER TABLE ONLY public.stocknews_istek
 
 
 --
--- Name: swing_splits swing_splits_pkey; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.swing_splits
-    ADD CONSTRAINT swing_splits_pkey PRIMARY KEY (symbol_id, split_date);
-
-
---
 -- Name: symbol_stats symbol_stats_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -15916,22 +15792,6 @@ ALTER TABLE ONLY public.symbols
 
 ALTER TABLE ONLY public.tl_mevduat_endeks
     ADD CONSTRAINT tl_mevduat_endeks_pkey PRIMARY KEY (tarih);
-
-
---
--- Name: tr_atr_rma tr_atr_rma_pkey; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.tr_atr_rma
-    ADD CONSTRAINT tr_atr_rma_pkey PRIMARY KEY (symbol_id, date);
-
-
---
--- Name: tr_cap_q tr_cap_q_pkey; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.tr_cap_q
-    ADD CONSTRAINT tr_cap_q_pkey PRIMARY KEY (code);
 
 
 --
@@ -16047,11 +15907,11 @@ ALTER TABLE ONLY public.tr_master
 
 
 --
--- Name: tr_mh tr_mh_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+-- Name: tr_pd_istek tr_pd_istek_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
-ALTER TABLE ONLY public.tr_mh
-    ADD CONSTRAINT tr_mh_pkey PRIMARY KEY (symbol_id, date);
+ALTER TABLE ONLY public.tr_pd_istek
+    ADD CONSTRAINT tr_pd_istek_pkey PRIMARY KEY (code);
 
 
 --
@@ -16076,14 +15936,6 @@ ALTER TABLE ONLY public.tr_untradable
 
 ALTER TABLE ONLY public.universe_ms2
     ADD CONSTRAINT universe_ms2_pkey PRIMARY KEY (year, symbol_id);
-
-
---
--- Name: us_old_del_q us_old_del_q_pkey; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.us_old_del_q
-    ADD CONSTRAINT us_old_del_q_pkey PRIMARY KEY (symbol_id);
 
 
 --
@@ -16133,13 +15985,6 @@ CREATE INDEX bilanco_takvim_report_date_idx ON public.bilanco_takvim USING btree
 
 
 --
--- Name: dq_flags_sym; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX dq_flags_sym ON public.dq_flags USING btree (symbol_id);
-
-
---
 -- Name: eodhd_ipo_u; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -16186,13 +16031,6 @@ CREATE INDEX kazanc_bulten_8k_ck ON public.kazanc_bulten_8k USING btree (cik, ka
 --
 
 CREATE INDEX ms_members_symbol_idx ON public.ms_members USING btree (symbol_id, cluster);
-
-
---
--- Name: samples_test_group_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX samples_test_group_idx ON public.samples USING btree (test_id, group_label);
 
 
 --
@@ -16252,31 +16090,10 @@ CREATE INDEX sirket_bilgi_symbol_id_idx ON public.sirket_bilgi USING btree (symb
 
 
 --
--- Name: swing_splits_sym; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX swing_splits_sym ON public.swing_splits USING btree (symbol_id);
-
-
---
 -- Name: tr_ff_m_ix; Type: INDEX; Schema: public; Owner: -
 --
 
 CREATE INDEX tr_ff_m_ix ON public.tr_ff_m USING btree (code, date);
-
-
---
--- Name: tr_lock_sd; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX tr_lock_sd ON public.tr_lock USING btree (symbol_id, date);
-
-
---
--- Name: us_me_permaticker_date_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX us_me_permaticker_date_idx ON public.us_me USING btree (permaticker, date);
 
 
 --
@@ -16319,22 +16136,6 @@ ALTER TABLE ONLY public.daily_bars
 
 
 --
--- Name: data_loads data_loads_symbol_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.data_loads
-    ADD CONSTRAINT data_loads_symbol_id_fkey FOREIGN KEY (symbol_id) REFERENCES public.symbols(id) ON DELETE CASCADE NOT VALID;
-
-
---
--- Name: dq_flags dq_flags_symbol_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.dq_flags
-    ADD CONSTRAINT dq_flags_symbol_id_fkey FOREIGN KEY (symbol_id) REFERENCES public.symbols(id) ON DELETE CASCADE NOT VALID;
-
-
---
 -- Name: eps_hist eps_hist_symbol_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -16359,27 +16160,11 @@ ALTER TABLE ONLY public.fund_snapshot
 
 
 --
--- Name: load_batches load_batches_symbol_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.load_batches
-    ADD CONSTRAINT load_batches_symbol_id_fkey FOREIGN KEY (symbol_id) REFERENCES public.symbols(id) ON DELETE CASCADE NOT VALID;
-
-
---
 -- Name: minute_bars minute_bars_symbol_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
 ALTER TABLE ONLY public.minute_bars
     ADD CONSTRAINT minute_bars_symbol_id_fkey FOREIGN KEY (symbol_id) REFERENCES public.symbols(id) ON DELETE CASCADE NOT VALID;
-
-
---
--- Name: samples samples_symbol_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.samples
-    ADD CONSTRAINT samples_symbol_id_fkey FOREIGN KEY (symbol_id) REFERENCES public.symbols(id) NOT VALID;
 
 
 --
@@ -16412,24 +16197,10 @@ CREATE POLICY auth_all ON public.daily_bars TO authenticated USING (true) WITH C
 
 
 --
--- Name: data_loads auth_all; Type: POLICY; Schema: public; Owner: -
---
-
-CREATE POLICY auth_all ON public.data_loads TO authenticated USING (true) WITH CHECK (true);
-
-
---
 -- Name: events auth_all; Type: POLICY; Schema: public; Owner: -
 --
 
 CREATE POLICY auth_all ON public.events TO authenticated USING (true) WITH CHECK (true);
-
-
---
--- Name: jobs auth_all; Type: POLICY; Schema: public; Owner: -
---
-
-CREATE POLICY auth_all ON public.jobs TO authenticated USING (true) WITH CHECK (true);
 
 
 --
@@ -16454,13 +16225,6 @@ CREATE POLICY auth_all ON public.minute_bars TO authenticated USING (true) WITH 
 
 
 --
--- Name: samples auth_all; Type: POLICY; Schema: public; Owner: -
---
-
-CREATE POLICY auth_all ON public.samples TO authenticated USING (true) WITH CHECK (true);
-
-
---
 -- Name: symbols auth_all; Type: POLICY; Schema: public; Owner: -
 --
 
@@ -16482,13 +16246,6 @@ CREATE POLICY auth_read ON public.corp_splits FOR SELECT TO authenticated USING 
 
 
 --
--- Name: dq_flags auth_read; Type: POLICY; Schema: public; Owner: -
---
-
-CREATE POLICY auth_read ON public.dq_flags FOR SELECT TO authenticated USING (true);
-
-
---
 -- Name: symbol_stats auth_read; Type: POLICY; Schema: public; Owner: -
 --
 
@@ -16500,6 +16257,12 @@ CREATE POLICY auth_read ON public.symbol_stats FOR SELECT TO authenticated USING
 --
 
 ALTER TABLE public.bilanco_takvim ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: bilanco_takvim_av_istek; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.bilanco_takvim_av_istek ENABLE ROW LEVEL SECURITY;
 
 --
 -- Name: bilanco_takvim_istek; Type: ROW SECURITY; Schema: public; Owner: -
@@ -16538,28 +16301,10 @@ ALTER TABLE public.corp_splits ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.daily_bars ENABLE ROW LEVEL SECURITY;
 
 --
--- Name: data_loads; Type: ROW SECURITY; Schema: public; Owner: -
---
-
-ALTER TABLE public.data_loads ENABLE ROW LEVEL SECURITY;
-
---
--- Name: dq_flags; Type: ROW SECURITY; Schema: public; Owner: -
---
-
-ALTER TABLE public.dq_flags ENABLE ROW LEVEL SECURITY;
-
---
 -- Name: eodhd_ipo; Type: ROW SECURITY; Schema: public; Owner: -
 --
 
 ALTER TABLE public.eodhd_ipo ENABLE ROW LEVEL SECURITY;
-
---
--- Name: eodhd_list_blob; Type: ROW SECURITY; Schema: public; Owner: -
---
-
-ALTER TABLE public.eodhd_list_blob ENABLE ROW LEVEL SECURITY;
 
 --
 -- Name: eps_hist; Type: ROW SECURITY; Schema: public; Owner: -
@@ -16633,12 +16378,6 @@ ALTER TABLE public.ipo_istek ENABLE ROW LEVEL SECURITY;
 --
 
 ALTER TABLE public.ipo_nasdaq ENABLE ROW LEVEL SECURITY;
-
---
--- Name: jobs; Type: ROW SECURITY; Schema: public; Owner: -
---
-
-ALTER TABLE public.jobs ENABLE ROW LEVEL SECURITY;
 
 --
 -- Name: bilanco_takvim kapi_oku; Type: POLICY; Schema: public; Owner: -
@@ -17480,12 +17219,6 @@ ALTER TABLE public.kazanc_istek ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.lm_sozluk ENABLE ROW LEVEL SECURITY;
 
 --
--- Name: load_batches; Type: ROW SECURITY; Schema: public; Owner: -
---
-
-ALTER TABLE public.load_batches ENABLE ROW LEVEL SECURITY;
-
---
 -- Name: macro_series; Type: ROW SECURITY; Schema: public; Owner: -
 --
 
@@ -17534,12 +17267,6 @@ ALTER TABLE public.ms_manual_excl ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.ms_members ENABLE ROW LEVEL SECURITY;
 
 --
--- Name: ms_mret; Type: ROW SECURITY; Schema: public; Owner: -
---
-
-ALTER TABLE public.ms_mret ENABLE ROW LEVEL SECURITY;
-
---
 -- Name: ms_review; Type: ROW SECURITY; Schema: public; Owner: -
 --
 
@@ -17564,23 +17291,10 @@ ALTER TABLE public.opsiyon_leaps_istek ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.pcr_istek ENABLE ROW LEVEL SECURITY;
 
 --
--- Name: swing_splits read_auth; Type: POLICY; Schema: public; Owner: -
---
-
-CREATE POLICY read_auth ON public.swing_splits FOR SELECT TO authenticated USING (true);
-
-
---
 -- Name: runner_settings; Type: ROW SECURITY; Schema: public; Owner: -
 --
 
 ALTER TABLE public.runner_settings ENABLE ROW LEVEL SECURITY;
-
---
--- Name: samples; Type: ROW SECURITY; Schema: public; Owner: -
---
-
-ALTER TABLE public.samples ENABLE ROW LEVEL SECURITY;
 
 --
 -- Name: sec_public_float; Type: ROW SECURITY; Schema: public; Owner: -
@@ -17631,22 +17345,10 @@ ALTER TABLE public.sh_ea ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.sh_flags ENABLE ROW LEVEL SECURITY;
 
 --
--- Name: sh_flags_q; Type: ROW SECURITY; Schema: public; Owner: -
---
-
-ALTER TABLE public.sh_flags_q ENABLE ROW LEVEL SECURITY;
-
---
 -- Name: sh_fund; Type: ROW SECURITY; Schema: public; Owner: -
 --
 
 ALTER TABLE public.sh_fund ENABLE ROW LEVEL SECURITY;
-
---
--- Name: sh_fund_done; Type: ROW SECURITY; Schema: public; Owner: -
---
-
-ALTER TABLE public.sh_fund_done ENABLE ROW LEVEL SECURITY;
 
 --
 -- Name: sh_jobs; Type: ROW SECURITY; Schema: public; Owner: -
@@ -17764,12 +17466,6 @@ ALTER TABLE public.stocknews_haber ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.stocknews_istek ENABLE ROW LEVEL SECURITY;
 
 --
--- Name: swing_splits; Type: ROW SECURITY; Schema: public; Owner: -
---
-
-ALTER TABLE public.swing_splits ENABLE ROW LEVEL SECURITY;
-
---
 -- Name: symbol_stats; Type: ROW SECURITY; Schema: public; Owner: -
 --
 
@@ -17786,30 +17482,6 @@ ALTER TABLE public.symbols ENABLE ROW LEVEL SECURITY;
 --
 
 ALTER TABLE public.tl_mevduat_endeks ENABLE ROW LEVEL SECURITY;
-
---
--- Name: tl_mevduat_endeks_gunluk_yedek; Type: ROW SECURITY; Schema: public; Owner: -
---
-
-ALTER TABLE public.tl_mevduat_endeks_gunluk_yedek ENABLE ROW LEVEL SECURITY;
-
---
--- Name: tr_atr_rma; Type: ROW SECURITY; Schema: public; Owner: -
---
-
-ALTER TABLE public.tr_atr_rma ENABLE ROW LEVEL SECURITY;
-
---
--- Name: tr_atrx; Type: ROW SECURITY; Schema: public; Owner: -
---
-
-ALTER TABLE public.tr_atrx ENABLE ROW LEVEL SECURITY;
-
---
--- Name: tr_cap_q; Type: ROW SECURITY; Schema: public; Owner: -
---
-
-ALTER TABLE public.tr_cap_q ENABLE ROW LEVEL SECURITY;
 
 --
 -- Name: tr_capinc; Type: ROW SECURITY; Schema: public; Owner: -
@@ -17902,12 +17574,6 @@ ALTER TABLE public.tr_isy_q ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.tr_jumps ENABLE ROW LEVEL SECURITY;
 
 --
--- Name: tr_lock; Type: ROW SECURITY; Schema: public; Owner: -
---
-
-ALTER TABLE public.tr_lock ENABLE ROW LEVEL SECURITY;
-
---
 -- Name: tr_manip_excl; Type: ROW SECURITY; Schema: public; Owner: -
 --
 
@@ -17926,10 +17592,10 @@ ALTER TABLE public.tr_manip_excl2 ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.tr_master ENABLE ROW LEVEL SECURITY;
 
 --
--- Name: tr_mh; Type: ROW SECURITY; Schema: public; Owner: -
+-- Name: tr_pd_istek; Type: ROW SECURITY; Schema: public; Owner: -
 --
 
-ALTER TABLE public.tr_mh ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.tr_pd_istek ENABLE ROW LEVEL SECURITY;
 
 --
 -- Name: tr_raw; Type: ROW SECURITY; Schema: public; Owner: -
@@ -17960,24 +17626,6 @@ ALTER TABLE public.univ_map ENABLE ROW LEVEL SECURITY;
 --
 
 ALTER TABLE public.universe_ms2 ENABLE ROW LEVEL SECURITY;
-
---
--- Name: us_chk_m; Type: ROW SECURITY; Schema: public; Owner: -
---
-
-ALTER TABLE public.us_chk_m ENABLE ROW LEVEL SECURITY;
-
---
--- Name: us_me; Type: ROW SECURITY; Schema: public; Owner: -
---
-
-ALTER TABLE public.us_me ENABLE ROW LEVEL SECURITY;
-
---
--- Name: us_old_del_q; Type: ROW SECURITY; Schema: public; Owner: -
---
-
-ALTER TABLE public.us_old_del_q ENABLE ROW LEVEL SECURITY;
 
 --
 -- Name: us_univ; Type: ROW SECURITY; Schema: public; Owner: -
