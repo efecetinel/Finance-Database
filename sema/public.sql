@@ -3039,6 +3039,105 @@ end $$;
 
 
 --
+-- Name: haber_er_baslik(jsonb, text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.haber_er_baslik(h jsonb, k text) RETURNS text
+    LANGUAGE sql IMMUTABLE
+    AS $$ select value from jsonb_each_text(coalesce(h,'{}'::jsonb)) where lower(key)=lower(k) limit 1 $$;
+
+
+--
+-- Name: haber_er_collect(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.haber_er_collect() RETURNS jsonb
+    LANGUAGE plpgsql
+    AS $$
+declare r record; j jsonb; v_n int; v_tok int; v_kalan text; v_ok int:=0; v_tekrar int:=0; v_hata int:=0; v_haber int:=0;
+begin
+  for r in select s.*, h.status_code st, h.content c, h.headers hd, h.error_msg em from public.haber_er_sorgu s
+           join net._http_response h on h.id=s.req and h.created >= s.at - interval '2 minutes' where s.durum='gonderildi' loop
+    begin
+      v_kalan := public.haber_er_baslik(r.hd,'X-RateLimit-Remaining');
+      if v_kalan is not null then
+        insert into public.runner_settings(key,value,updated_at) values ('newsapi_kalan', v_kalan, now()) on conflict (key) do update set value=excluded.value, updated_at=now();
+      end if;
+      if r.st = 429 then
+        update public.haber_er_sorgu set durum=case when r.deneme>=4 then 'hata' else 'bekliyor' end, hata='429' where id=r.id; v_tekrar:=v_tekrar+1; continue;
+      end if;
+      if r.st is distinct from 200 then raise exception 'HTTP % %', r.st, left(coalesce(r.c, r.em),150); end if;
+      j := r.c::jsonb;
+      if jsonb_typeof(j->'articles'->'results') is distinct from 'array' then raise exception 'yanıt: %', left(r.c,150); end if;
+      v_tok := nullif(public.haber_er_baslik(r.hd,'req-tokens'),'')::numeric::int;
+      with a as (select e from jsonb_array_elements(j->'articles'->'results') e),
+      ins as (insert into public.haber_er (uri, permaticker, code, yayin_utc, kaynak, baslik, url, tur, dil, olay_kimlik, tekrar, alaka, duygu, sorgu_id)
+        select e->>'uri', r.permaticker, r.code, (e->>'dateTime')::timestamptz, e->'source'->>'title', e->>'title', e->>'url', e->>'dataType', e->>'lang',
+               e->>'eventUri', (e->>'isDuplicate')::boolean, (e->>'relevance')::numeric::int,
+               case when jsonb_typeof(e->'sentiment')='number' then (e->>'sentiment')::numeric end, r.id
+        from a on conflict (uri, permaticker) do nothing returning 1)
+      select count(*) into v_n from ins;
+      update public.haber_er_sorgu set durum='tamam', toplam=(j->'articles'->>'totalResults')::int, gelen=jsonb_array_length(j->'articles'->'results'),
+             token=v_tok, cekim_zamani=now(), hata=null where id=r.id;
+      v_ok := v_ok+1; v_haber := v_haber + v_n;
+    exception when others then
+      update public.haber_er_sorgu set durum=case when r.deneme>=4 then 'hata' else 'bekliyor' end, hata=left(sqlerrm,200) where id=r.id;
+      v_hata := v_hata+1;
+    end;
+  end loop;
+  return jsonb_build_object('tamam',v_ok,'yeni_haber',v_haber,'tekrar',v_tekrar,'hata',v_hata,
+    'kalan_token',(select value from public.runner_settings where key='newsapi_kalan'),
+    'sirada',(select count(*) from public.haber_er_sorgu where durum in ('bekliyor','gonderildi')));
+end $$;
+
+
+--
+-- Name: haber_er_enc(text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.haber_er_enc(t text) RETURNS text
+    LANGUAGE sql IMMUTABLE
+    AS $$ select replace(replace(replace(replace(replace(t,'%','%25'),'&','%26'),' ','%20'),'''','%27'),',','%2C') $$;
+
+
+--
+-- Name: haber_er_fire(integer, numeric); Type: PROCEDURE; Schema: public; Owner: -
+--
+
+CREATE PROCEDURE public.haber_er_fire(IN p_n integer, IN p_bekle numeric DEFAULT 6)
+    LANGUAGE plpgsql
+    AS $$
+declare r record; v_key text; v_i int := 0; v_kalan int;
+begin
+  select value into v_key from public.runner_settings where key='newsapi_key';
+  select nullif(value,'')::int into v_kalan from public.runner_settings where key='newsapi_kalan';
+  if v_kalan is not null and v_kalan < 200 then raise notice 'kalan token % < 200, gönderilmedi', v_kalan; return; end if;
+  for r in select id, kw, d1, d2 from public.haber_er_sorgu where durum='bekliyor' order by id limit p_n loop
+    update public.haber_er_sorgu set req = net.http_get(
+      'https://eventregistry.org/api/v1/article/getArticles?apiKey='||v_key||'&resultType=articles&lang=eng&articlesSortBy=date&articlesCount=100&includeArticleBody=false&dataType=news&dataType=pr&'
+      ||public.haber_er_kwq(r.kw)||'&dateStart='||r.d1||'&dateEnd='||r.d2, timeout_milliseconds := 60000),
+      at=now(), durum='gonderildi', deneme=deneme+1 where id=r.id;
+    v_i := v_i + 1;
+    if v_i % 3 = 0 then commit; perform pg_sleep(p_bekle); end if;
+  end loop;
+  commit;
+end $$;
+
+
+--
+-- Name: haber_er_kwq(text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.haber_er_kwq(p_kw text) RETURNS text
+    LANGUAGE sql IMMUTABLE
+    AS $_$ with k as (select regexp_replace(p_kw,'!biz$','') kw, p_kw ~ '!biz$' biz)
+ select (select string_agg('keyword='||public.haber_er_enc(x),'&') from unnest(string_to_array(split_part(kw,'#',1),'|')) x)
+  || case when position('|' in split_part(kw,'#',1))>0 then '&keywordOper=or' else '' end || '&keywordLoc=title'
+  || case when position('#' in kw)>0 then '&conceptUri=http%3A%2F%2Fen.wikipedia.org%2Fwiki%2F'||public.haber_er_enc(split_part(kw,'#',2)) else '' end
+  || case when biz then '&categoryUri=news%2FBusiness' else '' end from k $_$;
+
+
+--
 -- Name: ia_fn_m(); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -13501,6 +13600,84 @@ CREATE TABLE public.fund_snapshot (
 
 
 --
+-- Name: haber_er; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.haber_er (
+    uri text NOT NULL,
+    permaticker bigint NOT NULL,
+    code text,
+    yayin_utc timestamp with time zone,
+    kaynak text,
+    baslik text,
+    url text,
+    tur text,
+    dil text,
+    olay_kimlik text,
+    tekrar boolean,
+    alaka integer,
+    duygu numeric,
+    sorgu_id bigint
+);
+
+
+--
+-- Name: TABLE haber_er; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.haber_er IS 'newsapi.ai (Event Registry) şirket haberleri (başlıkta şirket adı). Kaynak: getArticles, lang=eng, dataType news+pr. 13 Aralık 2026.';
+
+
+--
+-- Name: haber_er_sorgu; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.haber_er_sorgu (
+    id bigint NOT NULL,
+    permaticker bigint,
+    code text,
+    kw text NOT NULL,
+    d1 date NOT NULL,
+    d2 date NOT NULL,
+    toplam integer,
+    gelen integer,
+    token integer,
+    durum text DEFAULT 'bekliyor'::text NOT NULL,
+    cekim_zamani timestamp with time zone,
+    req bigint,
+    at timestamp with time zone,
+    deneme integer DEFAULT 0 NOT NULL,
+    hata text
+);
+
+
+--
+-- Name: TABLE haber_er_sorgu; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.haber_er_sorgu IS 'newsapi.ai (Event Registry) haber sorguları. Sıfır haber dönen sorgu da kayıtlı (toplam=0). token = req-tokens başlığı. 13 Aralık 2026.';
+
+
+--
+-- Name: haber_er_sorgu_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.haber_er_sorgu_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: haber_er_sorgu_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.haber_er_sorgu_id_seq OWNED BY public.haber_er_sorgu.id;
+
+
+--
 -- Name: insider_bos; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -15276,6 +15453,13 @@ ALTER TABLE ONLY public.bilanco_takvim_istek ALTER COLUMN id SET DEFAULT nextval
 
 
 --
+-- Name: haber_er_sorgu id; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.haber_er_sorgu ALTER COLUMN id SET DEFAULT nextval('public.haber_er_sorgu_id_seq'::regclass);
+
+
+--
 -- Name: veri_log id; Type: DEFAULT; Schema: public; Owner: -
 --
 
@@ -15392,6 +15576,30 @@ ALTER TABLE ONLY public.fiyat_ek_istek
 
 ALTER TABLE ONLY public.fund_snapshot
     ADD CONSTRAINT fund_snapshot_pkey PRIMARY KEY (symbol_id);
+
+
+--
+-- Name: haber_er haber_er_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.haber_er
+    ADD CONSTRAINT haber_er_pkey PRIMARY KEY (uri, permaticker);
+
+
+--
+-- Name: haber_er_sorgu haber_er_sorgu_permaticker_kw_d1_d2_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.haber_er_sorgu
+    ADD CONSTRAINT haber_er_sorgu_permaticker_kw_d1_d2_key UNIQUE (permaticker, kw, d1, d2);
+
+
+--
+-- Name: haber_er_sorgu haber_er_sorgu_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.haber_er_sorgu
+    ADD CONSTRAINT haber_er_sorgu_pkey PRIMARY KEY (id);
 
 
 --
@@ -16006,6 +16214,13 @@ CREATE INDEX events_type_date_idx ON public.events USING btree (event_type, even
 
 
 --
+-- Name: haber_er_permaticker_yayin_utc_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX haber_er_permaticker_yayin_utc_idx ON public.haber_er USING btree (permaticker, yayin_utc);
+
+
+--
 -- Name: kazanc_8k_kabul_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -16157,6 +16372,14 @@ ALTER TABLE ONLY public.events
 
 ALTER TABLE ONLY public.fund_snapshot
     ADD CONSTRAINT fund_snapshot_symbol_id_fkey FOREIGN KEY (symbol_id) REFERENCES public.symbols(id) ON DELETE CASCADE NOT VALID;
+
+
+--
+-- Name: haber_er haber_er_sorgu_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.haber_er
+    ADD CONSTRAINT haber_er_sorgu_id_fkey FOREIGN KEY (sorgu_id) REFERENCES public.haber_er_sorgu(id);
 
 
 --
@@ -16344,6 +16567,18 @@ CREATE POLICY fund_snapshot_read ON public.fund_snapshot FOR SELECT TO authentic
 
 
 --
+-- Name: haber_er; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.haber_er ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: haber_er_sorgu; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.haber_er_sorgu ENABLE ROW LEVEL SECURITY;
+
+--
 -- Name: insider_bos; Type: ROW SECURITY; Schema: public; Owner: -
 --
 
@@ -16412,6 +16647,20 @@ CREATE POLICY kapi_oku ON public.corp_splits FOR SELECT TO tradelab_reader USING
 --
 
 CREATE POLICY kapi_oku ON public.daily_bars FOR SELECT TO tradelab_reader USING (true);
+
+
+--
+-- Name: haber_er kapi_oku; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY kapi_oku ON public.haber_er FOR SELECT TO tradelab_reader USING (true);
+
+
+--
+-- Name: haber_er_sorgu kapi_oku; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY kapi_oku ON public.haber_er_sorgu FOR SELECT TO tradelab_reader USING (true);
 
 
 --
