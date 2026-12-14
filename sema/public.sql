@@ -1637,6 +1637,173 @@ end $$;
 
 
 --
+-- Name: ct_adlar(bigint); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.ct_adlar(p_pt bigint) RETURNS text[]
+    LANGUAGE sql STABLE
+    AS $$ with n as (
+   select name ad from public.sh_tickers2 where permaticker=p_pt
+   union select a.contraname from public.sh_actions a where a.action in ('namechangefrom','namechangeto') and a.ticker in (select ticker from public.sh_tickers2 where permaticker=p_pt))
+ select array_agg(distinct w) from (select lower(regexp_replace(split_part(btrim(ad),' ',1),'[^A-Za-z0-9&-]','','g')) w from n where ad is not null) z
+ where length(w)>=2 and w not in ('the','first','american','united','national','international','global','general','new') $$;
+
+
+--
+-- Name: ct_ceyrekler(date); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.ct_ceyrekler(p_d0d date) RETURNS text[]
+    LANGUAGE sql IMMUTABLE
+    AS $$ select array_agg(to_char(q,'YYYY')||'Q'||extract(quarter from q) order by o)
+    from (select (date_trunc('quarter', p_d0d) - interval '1 day' + make_interval(months => 3*k))::date q, o
+          from unnest(array[0,-1,1,-2,2,-3,3]) with ordinality u(k,o)) x $$;
+
+
+--
+-- Name: ct_collect(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.ct_collect() RETURNS jsonb
+    LANGUAGE plpgsql
+    AS $_$
+declare r record; j jsonb; v_tr jsonb; v_bas text; v_ad text[]; v_adok boolean; v_kb text; v_tk text; v_bk text; v_sonuc text;
+  v_t text; v_q text; v_ileri text; v_bulundu int:=0; v_bos int:=0; v_emin int:=0; v_tekrar int:=0; v_ad_yok boolean;
+begin
+  for r in select i.*, h.status_code st, h.content c from public.call_transcript_istek i
+           join net._http_response h on h.id=i.req and h.created >= i.at where i.durum='gonderildi' loop
+    v_t := r.adaylar[r.aday_i]; v_q := r.ceyrek_adaylari[r.ceyrek_i]; v_ileri := 'ceyrek'; v_sonuc := null; v_tk := null; v_bk := null; v_kb := null;
+    begin
+      if r.st is distinct from 200 or r.c not like '{%' then raise exception 'HTTP % %', r.st, left(r.c,100); end if;
+      j := r.c::jsonb;
+      if j ? 'Information' or j ? 'Note' then
+        update public.call_transcript_istek set durum=case when r.deneme>=6 then 'hata' else 'bekliyor' end, hata=left(coalesce(j->>'Information',j->>'Note'),200) where eid=r.eid;
+        v_tekrar := v_tekrar+1; continue;
+      end if;
+      v_tr := j->'transcript';
+      if j ? 'Error Message' then v_sonuc := 'gecersiz_kod'; v_ileri := 'ticker';
+      elsif jsonb_typeof(v_tr) is distinct from 'array' or jsonb_array_length(v_tr)=0 then v_sonuc := 'gorusme_yok';
+      else
+        select string_agg(coalesce(e->>'speaker','')||' '||coalesce(e->>'content',''), ' ' order by o) into v_bas from jsonb_array_elements(v_tr) with ordinality x(e,o) where o<=8;
+        v_ad := public.ct_adlar(r.permaticker);
+        v_adok := exists (select 1 from unnest(v_ad) w where lower(v_bas) ~ ('\m'||regexp_replace(w,'([.+*?^$()\[\]{}|\\-])','\\\1','g')||'\M'));
+        if not v_adok then v_sonuc := 'sirket_adi_yok'; v_ileri := 'ticker';
+        else
+          select metin into v_kb from public.kazanc_bulten where permaticker=r.permaticker and durum='tamam' and d0d between r.d0d-1 and r.d0d+3 order by abs(d0d-r.d0d) limit 1;
+          v_tk := public.ct_donem(v_bas); v_bk := public.ct_donem(v_kb);
+          if v_kb is null then v_sonuc := 'bulten_yok';
+          elsif split_part(v_tk,'|',1)<>'' and split_part(v_bk,'|',1)<>'' then
+            v_sonuc := case when split_part(v_tk,'|',1)=split_part(v_bk,'|',1) then 'eslesti' else 'donem_farkli' end;
+          elsif split_part(v_tk,'|',2)<>'' and split_part(v_bk,'|',2)<>'' then
+            v_sonuc := case when split_part(v_tk,'|',2)=split_part(v_bk,'|',2) then 'eslesti' else 'donem_farkli' end;
+          else v_sonuc := 'donem_belirsiz'; end if;
+        end if;
+      end if;
+      update public.call_transcript_istek set denenen = denenen || jsonb_build_array(jsonb_build_object('t',v_t,'q',v_q,'sonuc',v_sonuc,'gorusme',v_tk,'bulten',v_bk)), hata=null where eid=r.eid;
+      if v_sonuc='eslesti' then
+        insert into public.call_transcript (eid, permaticker, sorgu_ticker, d0d, av_ceyrek, paragraf_no, konusmaci, unvan, metin, sentiment)
+        select r.eid, r.permaticker, v_t, r.d0d, v_q, o::int, e->>'speaker', e->>'title', e->>'content',
+               case when e->>'sentiment' ~ '^-?[0-9.]+$' then (e->>'sentiment')::numeric end
+        from jsonb_array_elements(v_tr) with ordinality x(e,o)
+        on conflict (eid, av_ceyrek, paragraf_no) do update set metin=excluded.metin, konusmaci=excluded.konusmaci, unvan=excluded.unvan, sentiment=excluded.sentiment, cekildi=now();
+        update public.call_transcript_istek set durum='bulundu', bulunan_ticker=v_t, bulunan_ceyrek=v_q where eid=r.eid;
+        v_bulundu := v_bulundu+1; continue;
+      end if;
+      -- sonraki aday
+      if v_ileri='ceyrek' and r.ceyrek_i < array_length(r.ceyrek_adaylari,1) then
+        update public.call_transcript_istek set ceyrek_i=ceyrek_i+1, durum='bekliyor', deneme=0 where eid=r.eid;
+      elsif r.aday_i < array_length(r.adaylar,1) then
+        update public.call_transcript_istek set aday_i=aday_i+1, ceyrek_i=1, durum='bekliyor', deneme=0 where eid=r.eid;
+      else
+        select exists(select 1 from jsonb_array_elements(denenen) d where d->>'sonuc' in ('donem_belirsiz','bulten_yok')) into v_ad_yok from public.call_transcript_istek where eid=r.eid;
+        update public.call_transcript_istek set durum=case when v_ad_yok then 'emin_degil' else 'bos' end where eid=r.eid;
+        insert into public.call_transcript_bos (eid, denenen, cevap)
+        select eid, denenen, case when v_ad_yok then 'Şirket adı tutan görüşme(ler) var ama dönem bültenle doğrulanamadı (donem_belirsiz/bulten_yok) — alınmadı'
+                                  when exists(select 1 from jsonb_array_elements(denenen) d where d->>'sonuc'='donem_farkli') then 'Şirket görüşmesi var ama hiçbir aday çeyrek bülten dönemiyle eşleşmedi'
+                                  when exists(select 1 from jsonb_array_elements(denenen) d where d->>'sonuc'='sirket_adi_yok') then 'Gelen metin(ler) başka şirkete ait (şirket adı yok); doğru görüşme bulunamadı'
+                                  else 'Hiçbir ticker/çeyrek adayında görüşme yok' end
+        from public.call_transcript_istek where eid=r.eid
+        on conflict (eid) do update set denenen=excluded.denenen, cevap=excluded.cevap, guncellendi=now();
+        if v_ad_yok then v_emin := v_emin+1; else v_bos := v_bos+1; end if;
+      end if;
+    exception when others then
+      update public.call_transcript_istek set durum=case when r.deneme>=4 then 'hata' else 'bekliyor' end, hata=left(sqlerrm,200) where eid=r.eid;
+      v_tekrar := v_tekrar+1;
+    end;
+  end loop;
+  return jsonb_build_object('bulundu',v_bulundu,'bos',v_bos,'emin_degil',v_emin,'tekrar',v_tekrar,
+    'sirada',(select count(*) from public.call_transcript_istek where durum in ('bekliyor','gonderildi')));
+end $_$;
+
+
+--
+-- Name: ct_donem(text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.ct_donem(p_t text) RETURNS text
+    LANGUAGE plpgsql IMMUTABLE
+    AS $$
+declare s text := lower(regexp_replace(left(coalesce(p_t,''), 5000), '\s+', ' ', 'g'));
+  v_q text; v_qp int; v_e text; m text[]; p int;
+  pa constant text := '(first|second|third|fourth) (?:fiscal )?quarter(?: of| and full| and fiscal| and)?(?: fiscal)?(?: full)?(?: year)?,? ((?:19|20)[0-9][0-9])\M';
+  pb constant text := '\m(?:fiscal )?(?:year )?((?:19|20)[0-9][0-9]) (first|second|third|fourth) quarter';
+  pc constant text := '\mq([1-4]) (?:fiscal )?(?:year )?((?:19|20)[0-9][0-9])\M';
+  pe constant text := '(?:months|quarter|period|year) ended (january|february|march|april|may|june|july|august|september|october|november|december) [0-9]{1,2},? ((?:19|20)[0-9][0-9])';
+  qn constant jsonb := '{"first":1,"second":2,"third":3,"fourth":4}';
+  mn constant jsonb := '{"january":1,"february":2,"march":3,"april":4,"may":5,"june":6,"july":7,"august":8,"september":9,"october":10,"november":11,"december":12}';
+begin
+  p := regexp_instr(s, pa);
+  if p > 0 then m := regexp_match(s, pa); v_q := 'Q'||(qn->>m[1])||'/'||m[2]; v_qp := p; end if;
+  p := regexp_instr(s, pb);
+  if p > 0 and (v_qp is null or p < v_qp) then m := regexp_match(s, pb); v_q := 'Q'||(qn->>m[2])||'/'||m[1]; v_qp := p; end if;
+  p := regexp_instr(s, pc);
+  if p > 0 and (v_qp is null or p < v_qp) then m := regexp_match(s, pc); v_q := 'Q'||m[1]||'/'||m[2]; v_qp := p; end if;
+  m := regexp_match(s, pe);
+  if m is not null then v_e := 'E'||m[2]||'-'||lpad(mn->>m[1],2,'0'); end if;
+  return coalesce(v_q,'')||'|'||coalesce(v_e,'');
+end $$;
+
+
+--
+-- Name: ct_fire(integer, numeric); Type: PROCEDURE; Schema: public; Owner: -
+--
+
+CREATE PROCEDURE public.ct_fire(IN p_n integer, IN p_bekle numeric DEFAULT 1.2)
+    LANGUAGE plpgsql
+    AS $$
+declare r record; v_key text;
+begin
+  select value into v_key from public.runner_settings where key='av_key';
+  for r in select eid, adaylar[aday_i] t, ceyrek_adaylari[ceyrek_i] q from public.call_transcript_istek where durum='bekliyor' order by eid limit p_n loop
+    update public.call_transcript_istek set req = net.http_get('https://www.alphavantage.co/query?function=EARNINGS_CALL_TRANSCRIPT&symbol='||replace(r.t,'.','-')||'&quarter='||r.q||'&apikey='||v_key, timeout_milliseconds := 60000),
+      at=now(), durum='gonderildi', deneme=deneme+1 where eid=r.eid;
+    commit;
+    perform pg_sleep(p_bekle);
+  end loop;
+end $$;
+
+
+--
+-- Name: ct_yukle(text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.ct_yukle(p text) RETURNS integer
+    LANGUAGE plpgsql
+    AS $$
+declare v_n int;
+begin
+  with x as (select split_part(r,',',1)::bigint eid, split_part(r,',',2)::bigint pt, split_part(r,',',3) t, to_date(split_part(r,',',4),'YYMMDD') d
+             from unnest(string_to_array(p,';')) r where btrim(r)<>''),
+  i as (insert into public.call_transcript_istek (eid, permaticker, ticker, d0d, adaylar, ceyrek_adaylari)
+        select eid, pt, t, d, public.sn_adaylar(t, pt, d), public.ct_ceyrekler(d) from x
+        on conflict (eid) do update set permaticker=excluded.permaticker, ticker=excluded.ticker, d0d=excluded.d0d, adaylar=excluded.adaylar, ceyrek_adaylari=excluded.ceyrek_adaylari
+          where public.call_transcript_istek.durum not in ('bulundu') returning 1)
+  select count(*) into v_n from i;
+  return v_n;
+end $$;
+
+
+--
 -- Name: cuph_build_all(); Type: PROCEDURE; Schema: public; Owner: -
 --
 
@@ -13304,6 +13471,68 @@ ALTER SEQUENCE public.bilanco_takvim_istek_id_seq OWNED BY public.bilanco_takvim
 
 
 --
+-- Name: call_transcript; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.call_transcript (
+    eid bigint NOT NULL,
+    permaticker bigint,
+    sorgu_ticker text,
+    d0d date,
+    av_ceyrek text NOT NULL,
+    paragraf_no integer NOT NULL,
+    konusmaci text,
+    unvan text,
+    metin text,
+    sentiment numeric,
+    cekildi timestamp with time zone DEFAULT now()
+);
+
+
+--
+-- Name: TABLE call_transcript; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.call_transcript IS 'Bilanço görüşmesi metinleri (Alpha Vantage EARNINGS_CALL_TRANSCRIPT), olay (eid) başına; şirket adı + dönem (kazanc_bulten ile) doğrulandı. 14 Aralık 2026.';
+
+
+--
+-- Name: call_transcript_bos; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.call_transcript_bos (
+    eid bigint NOT NULL,
+    denenen jsonb,
+    cevap text,
+    guncellendi timestamp with time zone DEFAULT now()
+);
+
+
+--
+-- Name: call_transcript_istek; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.call_transcript_istek (
+    eid bigint NOT NULL,
+    permaticker bigint,
+    ticker text,
+    d0d date,
+    adaylar text[],
+    ceyrek_adaylari text[],
+    aday_i integer DEFAULT 1 NOT NULL,
+    ceyrek_i integer DEFAULT 1 NOT NULL,
+    durum text DEFAULT 'bekliyor'::text NOT NULL,
+    bulunan_ticker text,
+    bulunan_ceyrek text,
+    denenen jsonb DEFAULT '[]'::jsonb NOT NULL,
+    req bigint,
+    at timestamp with time zone,
+    deneme integer DEFAULT 0 NOT NULL,
+    hata text
+);
+
+
+--
 -- Name: catalog_events_id_seq; Type: SEQUENCE; Schema: public; Owner: -
 --
 
@@ -15499,6 +15728,30 @@ ALTER TABLE ONLY public.bilanco_takvim
 
 
 --
+-- Name: call_transcript_bos call_transcript_bos_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.call_transcript_bos
+    ADD CONSTRAINT call_transcript_bos_pkey PRIMARY KEY (eid);
+
+
+--
+-- Name: call_transcript call_transcript_eid_av_ceyrek_paragraf_no_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.call_transcript
+    ADD CONSTRAINT call_transcript_eid_av_ceyrek_paragraf_no_key UNIQUE (eid, av_ceyrek, paragraf_no);
+
+
+--
+-- Name: call_transcript_istek call_transcript_istek_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.call_transcript_istek
+    ADD CONSTRAINT call_transcript_istek_pkey PRIMARY KEY (eid);
+
+
+--
 -- Name: corp_divs corp_divs_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -16494,6 +16747,24 @@ ALTER TABLE public.bilanco_takvim_av_istek ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.bilanco_takvim_istek ENABLE ROW LEVEL SECURITY;
 
 --
+-- Name: call_transcript; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.call_transcript ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: call_transcript_bos; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.call_transcript_bos ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: call_transcript_istek; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.call_transcript_istek ENABLE ROW LEVEL SECURITY;
+
+--
 -- Name: corp_divs; Type: ROW SECURITY; Schema: public; Owner: -
 --
 
@@ -16619,6 +16890,20 @@ ALTER TABLE public.ipo_nasdaq ENABLE ROW LEVEL SECURITY;
 --
 
 CREATE POLICY kapi_oku ON public.bilanco_takvim FOR SELECT TO tradelab_reader USING (true);
+
+
+--
+-- Name: call_transcript kapi_oku; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY kapi_oku ON public.call_transcript FOR SELECT TO tradelab_reader USING (true);
+
+
+--
+-- Name: call_transcript_bos kapi_oku; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY kapi_oku ON public.call_transcript_bos FOR SELECT TO tradelab_reader USING (true);
 
 
 --
