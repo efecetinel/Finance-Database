@@ -23,6 +23,12 @@ begin
               join d on d.ticker=t.ticker where s.pazar='US' and d.mc > 0)
         update public.sirket_bilgi s set piyasa_degeri=m.mc, guncelleme=now() from m where s.pazar='US' and s.code=m.code;
         get diagnostics v_us = row_count;
+        -- 16 Aralık 2026: IPO listesi (ATHunter) için aynı yanıttan ipo.piyasa_degeri
+        with d as (select split_part(l,',',1) ticker, nullif(split_part(l,',',3),'')::numeric*1e6 mc from regexp_split_to_table(r.c, E'\n') l where l ~ '^[A-Z]' and l not like 'ticker,%'),
+        m as (select i.anahtar, d.mc from public.ipo i
+              join lateral (select ticker from public.sh_tickers2 t where t.permaticker=i.anahtar order by (not isdelisted) desc limit 1) t on true
+              join d on d.ticker=t.ticker where i.pazar='US' and d.mc > 0)
+        update public.ipo i set piyasa_degeri=m.mc, pd_tarihi=current_date from m where i.pazar='US' and i.anahtar=m.anahtar;
         update public.sirket_bilgi_istek set durum='bitti', hata=null where pazar='US' and code='*';
         insert into public.veri_log(at,kapsam,sorun,kanit,islem,gerekce,durum) values(now(),'sirket_bilgi','Haftalık piyasa değeri yenileme (ABD)',jsonb_build_object('guncellenen',v_us),'piyasa_degeri ← Sharadar daily','gece işi','tamam');
       else

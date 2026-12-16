@@ -16,6 +16,11 @@ fiyat-ek-fire-1,10 4 * * 2-6,t,select public.fiyat_ek_fire()
 fiyat-ek-fire-2,34 5 * * 2-6,t,select public.fiyat_ek_fire()
 gz-ebp-collect,45 14 * * 1-5,t,set statement_timeout=0; select public.gz_ebp_collect()
 gz-ebp-fire,40 14 * * 1-5,t,select public.gz_ebp_fire()
+ipo-hafta-baslat,0 9 * * 6,t,select public.ipo_hafta_baslat()
+ipo-hafta-collect-1,4 9 * * 6,t,select public.ipo_hafta_collect()
+ipo-hafta-collect-2,9 9 * * 6,t,select public.ipo_hafta_collect()
+ipo-hafta-fire-1,1 9 * * 6,t,"call public.ipo_istek_fire(20, 1.5)"
+ipo-hafta-fire-2,5 9 * * 6,t,"call public.ipo_istek_fire(30, 1.5)"
 kazanc-collect-1,25 22 * * 1-5,t,set statement_timeout=0; select public.kazanc_collect()
 kazanc-collect-2,30 22 * * 1-5,t,set statement_timeout=0; select public.kazanc_collect()
 kazanc-collect-3,40 22 * * 1-5,t,set statement_timeout=0; select public.kazanc_collect()

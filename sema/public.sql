@@ -3930,6 +3930,293 @@ CREATE FUNCTION public.intraday_session_slices(_from date, _to date, _period int
 
 
 --
+-- Name: ipo_ad_duzelt(text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.ipo_ad_duzelt(t text) RETURNS text
+    LANGUAGE plpgsql IMMUTABLE
+    AS $$ begin
+  if t ~ 'Ã|Ä|Å' then return convert_from(convert_to(t, 'LATIN1'), 'UTF8'); end if;
+  return t;
+exception when others then return t;
+end $$;
+
+
+--
+-- Name: ipo_getiri_yenile(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.ipo_getiri_yenile() RETURNS integer
+    LANGUAGE plpgsql
+    AS $$
+declare v_n int;
+begin
+  with p as (select i.pazar, i.anahtar, i.ilk_kapanis, i.arz_fiyati, s.rn, s.v
+             from public.ipo i
+             cross join lateral (select row_number() over (order by d) rn, v from (
+                select date d, closeadj::numeric v from public.sh_sep where i.pazar='US' and permaticker=i.anahtar and date >= i.ilk_islem
+                union all select date, (close*adj_factor)::numeric from public.daily_bars where i.pazar='TR' and symbol_id=i.anahtar and date >= i.ilk_islem) z order by d limit 253) s
+             where (i.getiri_1a is null or i.getiri_3a is null or i.getiri_1y is null) and i.ilk_islem is not null and i.arz_fiyati > 0),
+  g as (select pazar, anahtar,
+          round(max(ilk_kapanis/arz_fiyati*v) filter (where rn=22) / nullif(max(v) filter (where rn=1),0) - 1, 4) g1,
+          round(max(ilk_kapanis/arz_fiyati*v) filter (where rn=64) / nullif(max(v) filter (where rn=1),0) - 1, 4) g3,
+          round(max(ilk_kapanis/arz_fiyati*v) filter (where rn=253) / nullif(max(v) filter (where rn=1),0) - 1, 4) g12
+        from p group by 1,2),
+  u as (update public.ipo i set getiri_1a=coalesce(i.getiri_1a,g.g1), getiri_3a=coalesce(i.getiri_3a,g.g3), getiri_1y=coalesce(i.getiri_1y,g.g12), guncelleme=now()
+        from g where i.pazar=g.pazar and i.anahtar=g.anahtar
+          and (i.getiri_1a is distinct from coalesce(i.getiri_1a,g.g1) or i.getiri_3a is distinct from coalesce(i.getiri_3a,g.g3) or i.getiri_1y is distinct from coalesce(i.getiri_1y,g.g12)) returning 1)
+  select count(*) into v_n from u;
+  return v_n;
+end $$;
+
+
+--
+-- Name: ipo_hafta_baslat(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.ipo_hafta_baslat() RETURNS integer
+    LANGUAGE plpgsql
+    AS $$
+declare v_n int;
+begin
+  insert into public.ipo_istek (ay, kaynak, durum)
+  select 'nq_'||to_char(d,'YYYY-MM'), 'nasdaq', 'bekliyor' from unnest(array[date_trunc('month', current_date), date_trunc('month', current_date) - interval '1 month']) d
+  union all select 'hz_'||y, 'halkarz_yil', 'bekliyor' from unnest(array[extract(year from current_date)::int, extract(year from current_date - 31)::int]) y group by y
+  on conflict (ay) do update set durum='bekliyor', req=null;
+  update public.ipo_istek set durum='bekliyor', req=null where kaynak='halkarz_detay' and durum='liste_bekliyor';
+  select count(*) into v_n from public.ipo_istek where durum='bekliyor';
+  return v_n;
+end $$;
+
+
+--
+-- Name: ipo_hafta_collect(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.ipo_hafta_collect() RETURNS jsonb
+    LANGUAGE plpgsql
+    AS $_$
+-- 16 Aralık 2026 düzeltme: TR ilk gün = halkarz "Bist İlk İşlem Tarihi" ve sonrası ilk bar (öncesindeki listeleme öncesi barlar yok sayılır);
+-- ilk_kapanis = İş Yatırım ham kapanışı (tr_isy), yoksa daily_bars close; ilk_acilis = daily_bars open × (ilk_kapanis / daily_bars close);
+-- ad UTF-8 çift çözümü düzeltilir; "Kısmi Bölünme" (arz değil) alınmaz; fiyat aralıklı arzda arz_fiyati boş kalır (halkarz kesin fiyat vermiyor).
+declare r record; v jsonb; v_nq int:=0; v_tr int:=0; v_bek int:=0; v_hata int:=0; v_onar int:=0; v_id bigint; v_ilk date;
+begin
+  for r in select i.*, h.status_code st, h.content c from public.ipo_istek i join net._http_response h on h.id=i.req and h.created >= i.at - interval '2 minutes' where i.durum='gonderildi' loop
+    begin
+      if r.st is distinct from 200 then raise exception 'HTTP %', r.st; end if;
+      if r.kaynak='nasdaq' then
+        with x as (select e from jsonb_array_elements(case when jsonb_typeof(r.c::jsonb->'data'->'priced'->'rows')='array' then r.c::jsonb->'data'->'priced'->'rows' else '[]' end) e),
+        u as (insert into public.ipo_nasdaq (deal_id, ticker, company, exchange, price, shares, amount, priced_date, status, ay, alindi)
+              select e->>'dealID', e->>'proposedTickerSymbol', e->>'companyName', e->>'proposedExchange', nullif(replace(e->>'proposedSharePrice',',',''),'')::numeric,
+                     nullif(replace(e->>'sharesOffered',',',''),'')::numeric, nullif(regexp_replace(e->>'dollarValueOfSharesOffered','[$,]','','g'),'')::numeric,
+                     to_date(e->>'pricedDate','MM/DD/YYYY'), e->>'dealStatus', substr(r.ay,4), now() from x
+              on conflict (deal_id) do update set price=excluded.price, shares=excluded.shares, amount=excluded.amount, priced_date=excluded.priced_date, status=excluded.status, alindi=now() returning 1)
+        select count(*) into v_nq from u;
+        update public.ipo_istek set durum='bitti' where ay=r.ay;
+      elsif r.kaynak='halkarz_yil' then
+        insert into public.ipo_istek (ay, kaynak, durum)
+        select distinct 'hzd_'||s, 'halkarz_detay', 'bekliyor' from (select (regexp_matches(r.c, '<a href="https://halkarz.com/([a-z0-9-]+)/"', 'g'))[1] s) z
+        where s ~ '-a-s(-[0-9]+)?$' and not exists (select 1 from public.ipo i where i.pazar='TR' and i.kaynak_id=z.s)
+        on conflict (ay) do update set durum='bekliyor', req=null where public.ipo_istek.durum not in ('bitti','bolunme');
+        update public.ipo_istek set durum='bitti' where ay=r.ay;
+      elsif r.kaynak='halkarz_onar' then
+        update public.ipo_istek set veri=public.ipo_hz_ayikla(r.c), durum='bitti' where ay=r.ay; v_onar := v_onar+1;
+      else
+        v := public.ipo_hz_ayikla(r.c);
+        update public.ipo_istek set veri=v where ay=r.ay;
+        if (v->>'bolunme')::boolean is true then update public.ipo_istek set durum='bolunme' where ay=r.ay; continue; end if;
+        select id into v_id from public.symbols where exchange='IS' and code = coalesce((select new from public.tr_code_map where old=v->>'kod'), v->>'kod') limit 1;
+        v_ilk := (v->>'ilk_islem')::date;
+        if v_ilk is null or v_id is null or not exists (select 1 from public.daily_bars where symbol_id=v_id and date >= v_ilk) then
+          update public.ipo_istek set durum='liste_bekliyor' where ay=r.ay; v_bek := v_bek+1; continue;
+        end if;
+        insert into public.ipo (pazar, anahtar, kod, arz_kodu, ad, borsa, sektor, endustri, arz_tarihi, ilk_islem, arz_fiyati, arz_adet, arz_tutari, para, arz_tutari_usd,
+                                toplam_pay, halka_aciklik, ilk_acilis, ilk_kapanis, ilk_gun_getiri, kaynak, kaynak_id, guncelleme)
+        select 'TR', v_id, s.code, v->>'kod', public.ipo_ad_duzelt(coalesce(sb.ad, s.name, s.code)), v->>'pazar', sb.sektor, sb.endustri, v_ilk, b.date,
+               (v->>'fiyat')::numeric, (v->>'pay')::numeric, round((v->>'fiyat')::numeric*(v->>'pay')::numeric), 'TRY',
+               round((v->>'fiyat')::numeric*(v->>'pay')::numeric / nullif(y.usdtry::numeric,0)), y.sermaye::numeric, round((v->>'pay')::numeric/nullif(y.sermaye::numeric,0),2),
+               round((b.open*coalesce(y.close,b.close)/nullif(b.close,0))::numeric,4), coalesce(y.close,b.close)::numeric,
+               round(coalesce(y.close,b.close)::numeric/nullif((v->>'fiyat')::numeric,0)-1,4), 'halkarz.com + EODHD (daily_bars) + İş Yatırım (sermaye, USDTRY)', substr(r.ay,5), now()
+        from public.symbols s
+        join lateral (select * from public.daily_bars d where d.symbol_id=s.id and d.date >= v_ilk order by d.date limit 1) b on true
+        left join public.sirket_bilgi sb on sb.pazar='TR' and sb.code=s.code
+        left join lateral (select close, usdtry, sermaye from public.tr_isy t where t.code=s.code and t.date = b.date) y on true
+        where s.id=v_id
+        on conflict (pazar, anahtar) do nothing;
+        update public.ipo_istek set durum='bitti' where ay=r.ay; v_tr := v_tr+1;
+      end if;
+    exception when others then
+      update public.ipo_istek set durum='hata' where ay=r.ay; v_hata := v_hata+1;
+    end;
+  end loop;
+  return jsonb_build_object('nasdaq_satir',v_nq,'tr_yeni',v_tr,'tr_bekleyen',v_bek,'onar',v_onar,'hata',v_hata,
+    'us_yeni', public.ipo_us_esle(), 'tr_bar', public.ipo_tr_bar_onar(), 'getiri', public.ipo_getiri_yenile(), 'pd_tr', public.ipo_pd_tr(),
+    'detay_sirada', (select count(*) from public.ipo_istek where durum='bekliyor'));
+end $_$;
+
+
+--
+-- Name: ipo_hz_ayikla(text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.ipo_hz_ayikla(p_html text) RETURNS jsonb
+    LANGUAGE plpgsql IMMUTABLE
+    AS $$
+declare t text := regexp_replace(regexp_replace(coalesce(p_html,''), '<[^>]+>', ' ', 'g'), '\s+', ' ', 'g');
+  m text[]; v jsonb := '{}';
+  ay constant jsonb := '{"ocak":1,"şubat":2,"mart":3,"nisan":4,"mayıs":5,"haziran":6,"temmuz":7,"ağustos":8,"eylül":9,"ekim":10,"kasım":11,"aralık":12}';
+begin
+  m := regexp_match(t, 'Halka Arz Fiyatı/Aralığı : ([0-9.]+,[0-9]+|[0-9.]+) - ([0-9.]+,[0-9]+|[0-9.]+) TL');
+  if m is not null then
+    v := v || jsonb_build_object('fiyat_alt', replace(replace(m[1],'.',''),',','.')::numeric, 'fiyat_ust', replace(replace(m[2],'.',''),',','.')::numeric);
+  else
+    m := regexp_match(t, 'Halka Arz Fiyatı/Aralığı : ([0-9.]+,[0-9]+|[0-9.]+) TL');
+    if m is not null then v := v || jsonb_build_object('fiyat', replace(replace(m[1],'.',''),',','.')::numeric); end if;
+  end if;
+  m := regexp_match(t, ' Pay : ([0-9.]+) Lot');
+  if m is not null then v := v || jsonb_build_object('pay', replace(m[1],'.','')::numeric); end if;
+  m := regexp_match(t, 'Bist Kodu : ([A-Z0-9]{3,6})');
+  if m is not null then v := v || jsonb_build_object('kod', m[1]); end if;
+  m := regexp_match(t, 'Pazar : (Yıldız Pazar|Ana Pazar|Alt Pazar|Gelişen İşletmeler Pazarı|Yakın İzleme Pazarı)');
+  if m is not null then v := v || jsonb_build_object('pazar', m[1]); end if;
+  m := regexp_match(t, 'Bist İlk İşlem Tarihi : ([0-9]{1,2}) ([A-Za-zÇĞİÖŞÜçğıöşü]+) ([0-9]{4})');
+  if m is not null then v := v || jsonb_build_object('ilk_islem', make_date(m[3]::int, (ay->>lower(m[2]))::int, m[1]::int)); end if;
+  m := regexp_match(t, 'Halka Arz Tarihi : ([^:]{1,40}) (Halka Arz Fiyatı|Fiili Dolaşım)');
+  if m is not null then v := v || jsonb_build_object('arz_tarihi_metin', btrim(m[1])); end if;
+  if t ~ 'Halka Arz Tarihi : [^:]{0,40}Kısmi Bölünme' then v := v || '{"bolunme":true}'; end if;
+  return v;
+end $$;
+
+
+--
+-- Name: ipo_istek_fire(integer, numeric); Type: PROCEDURE; Schema: public; Owner: -
+--
+
+CREATE PROCEDURE public.ipo_istek_fire(IN p_n integer, IN p_bekle numeric DEFAULT 1.5)
+    LANGUAGE plpgsql
+    AS $$
+declare r record;
+begin
+  for r in select ay, kaynak from public.ipo_istek where durum='bekliyor' order by (kaynak='halkarz_detay'), ay limit p_n loop
+    update public.ipo_istek set req = case r.kaynak
+        when 'nasdaq' then net.http_get('https://api.nasdaq.com/api/ipo/calendar?date='||substr(r.ay,4), headers := '{"User-Agent":"Mozilla/5.0 (Windows NT 10.0; Win64; x64)","Accept":"application/json"}'::jsonb, timeout_milliseconds := 60000)
+        when 'halkarz_yil' then net.http_get('https://halkarz.com/k/halka-arz/'||substr(r.ay,4)||'/', timeout_milliseconds := 60000)
+        else net.http_get('https://halkarz.com/'||substr(r.ay,5)||'/', timeout_milliseconds := 60000) end,
+      at = now(), durum = 'gonderildi' where ay = r.ay;
+    commit;
+    perform pg_sleep(p_bekle);
+  end loop;
+end $$;
+
+
+--
+-- Name: ipo_pd_tr(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.ipo_pd_tr() RETURNS integer
+    LANGUAGE sql
+    AS $$ with u as (update public.ipo i set piyasa_degeri=x.pd, pd_tarihi=x.date
+   from (select distinct on (code) code, date, round(pd::numeric) pd from public.tr_isy where date >= current_date-14 and pd > 0 order by code, date desc) x
+   where i.pazar='TR' and i.kod=x.code and (i.pd_tarihi is distinct from x.date) returning 1) select count(*)::int from u $$;
+
+
+--
+-- Name: ipo_tr_bar_onar(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.ipo_tr_bar_onar() RETURNS jsonb
+    LANGUAGE plpgsql
+    AS $$
+-- 2026-12-16 (#54): EODHD bazı TR halka arzlarında ilk işlem gün(ler)ini vermiyor.
+-- ipo.ilk_islem ile daily_bars'taki ilk bar arasındaki eksik günler İş Yatırım (tr_isy) ham verisinden eklenir.
+-- Ölçek: fiyat ve adet hacim, eksik aralıktan sonraki ilk daily_bars barının tr_isy'ye oranıyla çarpılır (aynı ölçek).
+-- Ardından adj_compute. Ayrıca ilk işlemden sonra düzeltilmiş fiyatta tr_isy'de olmayan |%25| üstü sıçrama veri_log'a yazılır (otomatik değişiklik yok).
+declare r record; n_bar int := 0; n_sym int := 0; n_kir int := 0; m int;
+begin
+  for r in
+    select i.kod, i.anahtar sid, i.ilk_islem, f.d1, f.c1 / nullif(y1.close,0) p_olcek,
+           f.v1 / nullif(y1.vol_tl / nullif(coalesce(y1.aof, y1.close),0),0) v_olcek
+    from public.ipo i
+    cross join lateral (select b.date d1, b.close c1, b.volume v1 from public.daily_bars b where b.symbol_id=i.anahtar and b.date>=i.ilk_islem order by b.date limit 1) f
+    join public.tr_isy y1 on y1.code=i.kod and y1.date=f.d1
+    where i.pazar='TR' and f.d1 > i.ilk_islem and y1.close > 0
+  loop
+    insert into public.daily_bars(symbol_id, date, open, high, low, close, adj_close, volume, split_factor, adj_factor, vol_factor)
+    select r.sid, y.date, case when y.high = y.low then y.close * r.p_olcek end, y.high * r.p_olcek, y.low * r.p_olcek, y.close * r.p_olcek, y.close * r.p_olcek,
+           round(coalesce(y.vol_tl / nullif(coalesce(y.aof, y.close),0),0) * coalesce(r.v_olcek,1))::bigint, 1, 1, 1
+    from public.tr_isy y
+    where y.code=r.kod and y.date >= r.ilk_islem and y.date < r.d1 and y.close > 0 and extract(isodow from y.date) < 6
+    on conflict (symbol_id, date) do nothing;
+    get diagnostics m = row_count;
+    if m > 0 then
+      n_bar := n_bar + m; n_sym := n_sym + 1;
+      perform public.adj_compute(r.sid);
+      insert into public.veri_log(kapsam, code, symbol_id, date, sorun, islem, gerekce, durum, kanit)
+      values ('TR', r.kod, r.sid, r.ilk_islem, 'İlk işlem gün(ler)i daily_bars''ta yok (EODHD)', m||' bar tr_isy''den eklendi, adj_compute',
+              'ipo_tr_bar_onar: fiyat ve adet hacim sonraki barın ölçeğine çevrildi', 'bitti',
+              jsonb_build_object('ilk_bar_onceki', r.d1, 'fiyat_olcek', r.p_olcek, 'hacim_olcek', r.v_olcek));
+    end if;
+  end loop;
+
+  for r in
+    with x as (
+      select i.kod, b.symbol_id, b.date, b.close*b.adj_factor a, lag(b.close*b.adj_factor) over w pa, lag(b.date) over w pd, i.ilk_islem
+      from public.ipo i join public.daily_bars b on b.symbol_id=i.anahtar
+      where i.pazar='TR' and b.date >= greatest(i.ilk_islem, current_date - 120)
+      window w as (partition by b.symbol_id order by b.date))
+    select x.* from x
+    join public.tr_isy y0 on y0.code=x.kod and y0.date=x.pd join public.tr_isy y1 on y1.code=x.kod and y1.date=x.date
+    where x.pa > 0 and x.pd >= x.ilk_islem and abs(x.a/x.pa - 1) > 0.25 and abs(y1.close/nullif(y0.close,0) - 1) <= 0.25
+      and not exists (select 1 from public.veri_log v where v.symbol_id=x.symbol_id and v.date=x.date and v.sorun like 'Ölçek kırılması%')
+  loop
+    insert into public.veri_log(kapsam, code, symbol_id, date, sorun, islem, durum, kanit)
+    values ('TR', r.kod, r.symbol_id, r.date, 'Ölçek kırılması: düzeltilmiş fiyat |%25| üstü sıçradı, İş Yatırım ham fiyatı sıçramıyor', 'kontrol edilecek', 'acik',
+            jsonb_build_object('onceki', r.pd, 'oran', round((r.a/r.pa)::numeric, 4)));
+    n_kir := n_kir + 1;
+  end loop;
+  return jsonb_build_object('eklenen_bar', n_bar, 'hisse', n_sym, 'olcek_kirilmasi', n_kir);
+end $$;
+
+
+--
+-- Name: ipo_us_esle(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.ipo_us_esle() RETURNS integer
+    LANGUAGE plpgsql
+    AS $_$
+declare v_n int;
+begin
+  with n as (select * from public.ipo_nasdaq q where q.status='Priced' and q.price > 0 and q.priced_date >= current_date - 120
+             and not exists (select 1 from public.ipo i where i.pazar='US' and i.kaynak_id=q.deal_id)),
+  c as (select distinct on (n.deal_id) n.*, t.permaticker, t.name, t.exchange tex, t.sector, t.industry
+        from n join public.sh_tickers2 t on t.permaticker in (
+              select t1.permaticker from public.sh_tickers2 t1 where t1.ticker = n.ticker
+              union select t1.permaticker from public.sh_tickers2 t1 where t1.isdelisted and t1.ticker like n.ticker||'%' and t1.ticker ~ ('^'||n.ticker||'[0-9]+$')
+              union select t2.permaticker from public.sh_actions a join public.sh_tickers2 t2 on t2.ticker=a.ticker where a.action='tickerchangefrom' and a.contraticker=n.ticker)
+        where t.firstpricedate between n.priced_date-3 and n.priced_date+15 and t.permaticker in (select permaticker from public.sh_q)
+          and not exists (select 1 from public.ipo i where i.pazar='US' and i.anahtar=t.permaticker)
+        order by n.deal_id, abs(t.firstpricedate-n.priced_date)),
+  f as (select c.*, s.date d1, s.closeunadj::numeric k1, (s.open*s.closeunadj/nullif(s.close,0))::numeric a1,
+          (select sharesbas::numeric from public.sh_fund fd where fd.permaticker=c.permaticker and fd.date >= s.date and fd.sharesbas>0 order by fd.date limit 1) pay
+        from c join lateral (select * from public.sh_sep s where s.permaticker=c.permaticker and s.date >= c.priced_date order by s.date limit 1) s on true),
+  i as (insert into public.ipo (pazar, anahtar, kod, arz_kodu, ad, borsa, sektor, endustri, arz_tarihi, ilk_islem, arz_fiyati, arz_adet, arz_tutari, para, arz_tutari_usd,
+                               toplam_pay, halka_aciklik, ilk_acilis, ilk_kapanis, ilk_gun_getiri, kaynak, kaynak_id, guncelleme)
+        select 'US', permaticker, (select ticker from public.sh_tickers2 x where x.permaticker=f.permaticker order by (not isdelisted) desc limit 1), ticker, name, tex, sector, industry,
+               priced_date, d1, price, shares, amount, 'USD', amount, pay, round(shares/nullif(pay,0),4), round(a1,4), k1, round(k1/nullif(price,0)-1,4),
+               'Nasdaq IPO takvimi + Sharadar', deal_id, now() from f
+        on conflict (pazar, anahtar) do nothing returning 1)
+  select count(*) into v_n from i;
+  -- toplam payı sonradan gelenler
+  update public.ipo i set toplam_pay=x.pay, halka_aciklik=round(i.arz_adet/x.pay,4), guncelleme=now()
+  from (select i2.anahtar, (select sharesbas::numeric from public.sh_fund fd where fd.permaticker=i2.anahtar and fd.date >= i2.ilk_islem and fd.sharesbas>0 order by fd.date limit 1) pay
+        from public.ipo i2 where i2.pazar='US' and i2.toplam_pay is null) x
+  where i.pazar='US' and i.anahtar=x.anahtar and x.pay is not null;
+  return v_n;
+end $_$;
+
+
+--
 -- Name: k8_tick(); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -8591,6 +8878,12 @@ begin
               join d on d.ticker=t.ticker where s.pazar='US' and d.mc > 0)
         update public.sirket_bilgi s set piyasa_degeri=m.mc, guncelleme=now() from m where s.pazar='US' and s.code=m.code;
         get diagnostics v_us = row_count;
+        -- 16 Aralık 2026: IPO listesi (ATHunter) için aynı yanıttan ipo.piyasa_degeri
+        with d as (select split_part(l,',',1) ticker, nullif(split_part(l,',',3),'')::numeric*1e6 mc from regexp_split_to_table(r.c, E'\n') l where l ~ '^[A-Z]' and l not like 'ticker,%'),
+        m as (select i.anahtar, d.mc from public.ipo i
+              join lateral (select ticker from public.sh_tickers2 t where t.permaticker=i.anahtar order by (not isdelisted) desc limit 1) t on true
+              join d on d.ticker=t.ticker where i.pazar='US' and d.mc > 0)
+        update public.ipo i set piyasa_degeri=m.mc, pd_tarihi=current_date from m where i.pazar='US' and i.anahtar=m.anahtar;
         update public.sirket_bilgi_istek set durum='bitti', hata=null where pazar='US' and code='*';
         insert into public.veri_log(at,kapsam,sorun,kanit,islem,gerekce,durum) values(now(),'sirket_bilgi','Haftalık piyasa değeri yenileme (ABD)',jsonb_build_object('guncellenen',v_us),'piyasa_degeri ← Sharadar daily','gece işi','tamam');
       else
@@ -14042,7 +14335,9 @@ CREATE TABLE public.ipo (
     getiri_1y numeric,
     kaynak text,
     kaynak_id text,
-    guncelleme timestamp with time zone DEFAULT now()
+    guncelleme timestamp with time zone DEFAULT now(),
+    piyasa_degeri numeric,
+    pd_tarihi date
 );
 
 
@@ -14054,6 +14349,13 @@ COMMENT ON TABLE public.ipo IS 'Halka arzlar 2016+ (ABD: Nasdaq IPO takvimi + Sh
 
 
 --
+-- Name: COLUMN ipo.piyasa_degeri; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.ipo.piyasa_degeri IS 'Güncel piyasa değeri (US: USD, Sharadar daily; TR: TL, İş Yatırım PD) — haftalık';
+
+
+--
 -- Name: ipo_istek; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -14062,7 +14364,8 @@ CREATE TABLE public.ipo_istek (
     kaynak text,
     req bigint,
     at timestamp with time zone,
-    durum text
+    durum text,
+    veri jsonb
 );
 
 
