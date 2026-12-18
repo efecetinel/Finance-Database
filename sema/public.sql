@@ -2416,6 +2416,540 @@ end $_$;
 
 
 --
+-- Name: eu_ad_norm(text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.eu_ad_norm(t text) RETURNS text
+    LANGUAGE sql IMMUTABLE
+    AS $$
+  select btrim(regexp_replace(regexp_replace(lower(coalesce(t,'')),
+    '\m(plc|p\.l\.c|ag|se|sa|s\.a|nv|n\.v|inc|corp|corporation|co|company|ltd|limited|spa|s\.p\.a|ab|publ|asa|oyj|a/s|kgaa|gmbh|holding|holdings|group|grupo|the|class|cl|a|b|ser|series|reg|registered|shares|ord|ordinary)\M', ' ', 'g'),
+    '[^a-z0-9]+', ' ', 'g'))
+$$;
+
+
+--
+-- Name: eu_adj_hepsi(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.eu_adj_hepsi() RETURNS jsonb
+    LANGUAGE plpgsql
+    AS $$
+declare r record; n int := 0; e int := 0;
+begin
+  for r in select id from public.symbols where market in ('UK hisse','Avrupa hisse') and first_date is not null loop
+    begin perform public.adj_compute(r.id); n := n + 1;
+    exception when others then e := e + 1;
+      insert into public.veri_log(kapsam, symbol_id, sorun, islem, durum) values ('EU', r.id, 'adj_compute hata', left(sqlerrm,200), 'acik');
+    end;
+  end loop;
+  return jsonb_build_object('ok', n, 'hata', e);
+end $$;
+
+
+--
+-- Name: eu_adj_hepsi_p(); Type: PROCEDURE; Schema: public; Owner: -
+--
+
+CREATE PROCEDURE public.eu_adj_hepsi_p()
+    LANGUAGE plpgsql
+    AS $$
+declare r record; n int := 0; t0 timestamptz := clock_timestamp();
+begin
+  perform set_config('statement_timeout', '0', false);
+  for r in select id from public.symbols where market in ('UK hisse','Avrupa hisse') and first_date is not null
+           and not coalesce((extra->>'adj_tamam')::boolean, false) order by id loop
+    begin perform public.adj_compute(r.id);
+      update public.symbols set extra = extra || '{"adj_tamam":true}' where id = r.id;
+    exception when others then
+      insert into public.veri_log(kapsam, symbol_id, sorun, islem, durum) values ('EU', r.id, 'adj_compute hata', left(sqlerrm,200), 'acik');
+    end;
+    n := n + 1;
+    exit when clock_timestamp() - t0 > interval '95 seconds';
+    if n % 100 = 0 then commit; end if;
+  end loop;
+  commit;
+end $$;
+
+
+--
+-- Name: eu_buyukluk_kur(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.eu_buyukluk_kur() RETURNS integer
+    LANGUAGE plpgsql
+    AS $_$
+declare y int; n int := 0; m int;
+begin
+  perform set_config('statement_timeout','0',true);
+  for y in 2000 .. extract(year from current_date)::int loop
+    insert into public.eu_buyukluk(yil, symbol_id, tarih, kapanis, para, kapanis_usd, pay, pay_tarihi, piyasa_degeri_usd, nom_hacim20_usd, evren)
+    select y, s.id, b.date, b.close, s.currency, b.close * fx.k, case when pc.c between 0.001 and 1000 then sh.pay * pc.c end, sh.d,
+           case when pc.c between 0.001 and 1000 and b.close * fx.k * sh.pay * pc.c < 1e12
+                and not (b.close * fx.k * sh.pay * pc.c > 1e9 and coalesce(h.nom,0) * fx.k < 1e-5 * b.close * fx.k * sh.pay * pc.c) then b.close * fx.k * sh.pay * pc.c end, h.nom * fx.k,
+           coalesce((s.extra->>'evren')::boolean, true)
+    from public.symbols s
+    join lateral (select date, close, coalesce(split_factor,1) sf from public.daily_bars where symbol_id = s.id and date <= make_date(y,5,31) and date >= make_date(y,5,21) order by date desc limit 1) b on true
+    join lateral (select case s.currency
+                   when 'EUR' then (select close from public.daily_bars where symbol_id=71285 and date <= b.date order by date desc limit 1)
+                   when 'GBX' then (select close from public.daily_bars where symbol_id=106155 and date <= b.date order by date desc limit 1) / 100
+                   when 'GBP' then (select close from public.daily_bars where symbol_id=106155 and date <= b.date order by date desc limit 1)
+                   when 'CHF' then 1 / (select close from public.daily_bars where symbol_id=106156 and date <= b.date order by date desc limit 1)
+                   when 'SEK' then 1 / (select close from public.daily_bars where symbol_id=106157 and date <= b.date order by date desc limit 1)
+                   when 'USD' then 1 end k) fx on true
+    left join lateral (select avg(x.close * x.volume * coalesce(x.vol_factor,1) * coalesce(x.split_factor,1)) nom
+                       from (select close, volume, vol_factor, split_factor from public.daily_bars where symbol_id = s.id and date <= b.date order by date desc limit 20) x) h on true
+    left join lateral (select (v->>'dateFormatted')::date d, (v->>'shares')::float8 pay
+                       from public.eu_aday a cross join lateral jsonb_each(coalesce(a.fund->'outstandingShares'->'quarterly', '{}'::jsonb)) j(k, v)
+                       where a.ticker = s.extra->>'eodhd' and v->>'dateFormatted' ~ '^\d{4}-\d{2}-\d{2}$' and (v->>'shares')::float8 > 0
+                         and (v->>'dateFormatted')::date <= b.date and (v->>'dateFormatted')::date >= b.date - 550
+                       order by 1 desc limit 1) sh on true
+    left join lateral (select public.eu_pay_carpan(s.id, b.date) c) pc on true
+    where s.market in ('UK hisse','Avrupa hisse')
+    on conflict (yil, symbol_id) do update set tarih=excluded.tarih, kapanis=excluded.kapanis, para=excluded.para, kapanis_usd=excluded.kapanis_usd,
+      pay=excluded.pay, pay_tarihi=excluded.pay_tarihi, piyasa_degeri_usd=excluded.piyasa_degeri_usd, nom_hacim20_usd=excluded.nom_hacim20_usd, evren=excluded.evren;
+    get diagnostics m = row_count; n := n + m;
+  end loop;
+  return n;
+end $_$;
+
+
+--
+-- Name: eu_evren_kur(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.eu_evren_kur() RETURNS jsonb
+    LANGUAGE plpgsql
+    AS $_$
+-- tradelab#56: eu_aday adaylarından nihai evren. karar = 'al' ya da 'cikar' (neden yazılır). Veri silmez.
+-- Sınıf (A/B pay) tekrarı fiyat indikten sonra nominal hacimle ayrıca ayıklanır.
+begin
+  update public.eu_aday a set karar = 'al', neden = case when a.neden = 'ek_yabanci_isin_ana' then a.neden end,
+    isin = coalesce(a.isin, nullif(a.fund->>'General::ISIN','NA'));
+  -- 1) EODHD türü adi hisse değil
+  update public.eu_aday set karar='cikar', neden='tur: '||(fund->>'General::Type')
+   where fund ? 'General::Type' and fund->>'General::Type' <> 'Common Stock';
+  -- 2) adi hisse olmayan kotasyonlar (imtiyazlı, tahvil, varant, ikinci işlem hattı)
+  update public.eu_aday set karar='cikar', neden='adi_hisse_degil'
+   where karar='al' and (ad ~* '(\m\d+(\.\d+)? ?%|\mCULS\M|\mWAR\d*\M|Warrant|\mLINIE\M|Genuss|\mPfd\M|\mPref|\mConv(ertible)?\M|\mBonds?\M|\mNotes?\M|\mTO ?\d+\M|\mBTA\M|\mRights?\M)'
+                         or kod ~ '-(TO|BTA|BTU|TR|UR|IL)\d*$');
+  -- 3) yatırım ortaklığı / fon / REIT / SPAC
+  update public.eu_aday set karar='cikar', neden='fon_reit_spac'
+   where karar='al' and (
+     coalesce(fund->>'General::Industry','') ~* 'REIT' or coalesce(fund->>'General::GicIndustry','') ~* 'Real Estate Investment Trust'
+     or fund->>'General::Industry' = 'Shell Companies'
+     or ad ~* '(SOCIMI|SICAV|\mSIIQ\M|\mREIT\M|\mVCT\M|Venture Capital Trust|Acquisition Corp|Acquisition Co\M|Acquisition Company|\mSPAC\M)' or (ad ~* '\mFunds?\M' and ad !~* '(Management|Holdings|Group)')
+     or (ad_fon_benzeri and ad !~* '(Management|Holdings|Group)' and (coalesce(fund->>'General::Industry','NA') in ('NA','','Asset Management','Capital Markets','Other') or fund->>'General::Industry' ~* 'Asset Management|Closed-End'))
+     or (borsa='LSE' and fund->>'General::Industry' ~* 'Asset Management|Closed-End'
+         and ad ~* '(Trust|Fund|Investment|Investors|Income|Ventures|Opportunit|Emerging|Smaller|Equity|Global|Asia|Europe|Japan|China|India|Frontier|Growth|Private Equity)'
+         and ad !~* '(Management|Holdings|Group)'));
+  -- 4) ISIN ülkesi ana borsa ülkesi değil (ek_yabanci_isin_ana olanlar: ISIN ülkesinin kendi borsası bizde yok, en uygun borsa seçildi)
+  update public.eu_aday a set karar='cikar', neden='isin_yabanci'
+   where karar='al' and coalesce(neden,'') <> 'ek_yabanci_isin_ana' and isin is not null and not (left(isin,2) = any (case borsa
+     when 'LSE' then '{GB,JE,GG,IM,IE,BM,KY,VG,CY,MT,GI,LU,CW,PA}'::text[]
+     when 'XETRA' then '{DE,LU,IE,JE,GG,BM,KY,VG,CY,MT,LI}'::text[] when 'PA' then '{FR,LU,IE,JE,GG,BM,KY,VG,CY,MT,MC}'::text[]
+     when 'AS' then '{NL,LU,IE,JE,GG,BM,KY,VG,CY,MT,CW}'::text[] when 'MI' then '{IT,LU,IE,JE,GG,BM,KY,VG,CY,MT}'::text[]
+     when 'MC' then '{ES,LU,IE,JE,GG,BM,KY,VG,CY,MT}'::text[] when 'SW' then '{CH,LI,LU,IE,JE,GG,BM,KY,VG,CY,MT}'::text[]
+     else '{SE,LU,IE,JE,GG,BM,KY,VG,CY,MT}'::text[] end));
+  -- 5) ISIN'siz: şirket türü eki başka ülkeye ait (Inc, Corp, plc, S.p.A, N.V., AB, ASA, Oyj, A/S, AG, GmbH, KGaA, Ltd)
+  update public.eu_aday set karar='cikar', neden='yabanci_sirket_turu'
+   where karar='al' and isin is null and (
+        ad ~* '(\mInc\M|\mCorp(oration)?\M|\mIncorporated\M|\mLLC\M|\mASA\M|\mOyj\M|\mA/S\M)'
+     or (borsa <> 'LSE' and ad ~* '\m(plc|p\.l\.c)\M')
+     or (borsa not in ('LSE','SW') and ad ~* '\m(Ltd|Limited)\M')
+     or (borsa <> 'MI' and ad ~* '\m(S\.?p\.?A)\M')
+     or (borsa not in ('AS','PA') and ad ~* '\mN\.?V\M')
+     or (borsa <> 'ST' and ad ~* '\m(AB|publ)\M')
+     or (borsa not in ('XETRA','SW') and ad ~* '\m(AG|GmbH|KGaA|Aktiengesellschaft)\M'));
+  -- 6) ISIN'siz: aynı adlı ISIN'li başka bir kotasyon ya da ABD şirketi var (aynı borsadaki eski/ikinci hat dahil)
+  with e as materialized (select distinct borsa, ticker, public.eu_ad_norm(ad) n from public.eu_aday where isin is not null
+                          union select distinct 'US', null, public.eu_ad_norm(name) from public.sh_tickers2),
+       a2 as materialized (select ticker, borsa, public.eu_ad_norm(ad) n from public.eu_aday where karar='al' and isin is null),
+       h as (select distinct a2.ticker from a2 join e on e.n = a2.n where length(a2.n) >= 4)
+  update public.eu_aday a set karar='cikar', neden='ikinci_kotasyon_ad' from h where a.ticker = h.ticker;
+  -- 7) aynı ISIN: aktif olan, yoksa ilk
+  update public.eu_aday a set karar='cikar', neden='isin_tekrar'
+   where karar='al' and isin is not null and exists (select 1 from public.eu_aday b where b.karar='al' and b.isin=a.isin and b.ticker<>a.ticker
+     and ((b.durum_liste='a' and a.durum_liste='d') or (b.durum_liste=a.durum_liste and b.ticker < a.ticker)));
+  return (select jsonb_object_agg(k, c) from (select case when karar='al' then 'al' else neden end k, count(*) c from public.eu_aday group by 1) x);
+end $_$;
+
+
+--
+-- Name: eu_fund_collect(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.eu_fund_collect() RETURNS jsonb
+    LANGUAGE plpgsql
+    AS $$
+declare r record; n_ok int := 0; n_err int := 0;
+begin
+  for r in select a.ticker, h.status_code, h.content, h.error_msg, h.timed_out from public.eu_aday a
+           join net._http_response h on h.id = a.req_id and h.created >= a.fired_at - interval '2 minutes'
+           where a.durum = 'gonderildi' loop
+    begin
+      if r.status_code = 200 and r.content ~ '^\s*\{' then
+        update public.eu_aday set fund = r.content::jsonb, durum='bitti', alindi=now() where ticker=r.ticker; n_ok := n_ok+1;
+      else
+        update public.eu_aday set durum = case when r.status_code in (429,500,502,503,504) or r.timed_out then 'tekrar' else 'hata' end,
+          hata = coalesce(r.status_code::text,'')||' '||left(coalesce(r.error_msg, r.content,''),120) where ticker=r.ticker; n_err := n_err+1;
+      end if;
+    exception when others then update public.eu_aday set durum='hata', hata=left(sqlerrm,150) where ticker=r.ticker; n_err := n_err+1;
+    end;
+  end loop;
+  -- 30 dakikadır yanıtı gelmeyen istek yeniden sıraya alınır
+  update public.eu_aday a set durum='tekrar' where a.durum='gonderildi' and a.fired_at < now() - interval '30 minutes'
+    and not exists (select 1 from net._http_response h where h.id=a.req_id);
+  return jsonb_build_object('ok', n_ok, 'hata', n_err,
+    'kalan', (select count(*) from public.eu_aday where durum in ('bekliyor','tekrar','gonderildi')),
+    'bitti', (select count(*) from public.eu_aday where durum='bitti'));
+end $$;
+
+
+--
+-- Name: eu_fund_fire(integer); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.eu_fund_fire(p_n integer DEFAULT 100) RETURNS integer
+    LANGUAGE plpgsql
+    AS $$
+-- Kart tradelab#56: Avrupa adaylarının EODHD fundamentals isteğini gönderir (hisse başı 10 çağrı). Geçici iş.
+declare k text; n int := 0; r record;
+begin
+  select value into k from public.runner_settings where key='eodhd_api_key';
+  for r in select ticker from public.eu_aday where durum in ('bekliyor','tekrar') order by ticker limit p_n loop
+    update public.eu_aday set req_id = net.http_get('https://eodhd.com/api/fundamentals/'||r.ticker
+      ||'?filter=General::Code,General::Name,General::ISIN,General::CountryISO,General::Type,General::Sector,General::Industry,General::GicSector,General::GicIndustry,General::CurrencyCode,General::IPODate,General::IsDelisted,Earnings::History,outstandingShares&fmt=json&api_token='||k,
+      timeout_milliseconds => 60000),
+      fired_at = now(), durum = 'gonderildi', hata = null
+    where ticker = r.ticker;
+    n := n + 1;
+  end loop;
+  return n;
+end $$;
+
+
+--
+-- Name: eu_pay_carpan(bigint, date); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.eu_pay_carpan(p_sid bigint, p_d date) RETURNS double precision
+    LANGUAGE sql STABLE
+    AS $$
+-- EODHD outstandingShares geçmişi çoğu hissede sonraki bölünmelere göre düzeltilmiş, bazılarında ham.
+-- p_d'den sonraki her split için: hisse serisinde split etrafında pay sayısı split oranında sıçrıyorsa seri hamdır (çarpan 1),
+-- sıçramıyorsa düzeltilmiştir (çarpan 1/oran). Veri yoksa düzeltilmiş varsayılır.
+  select coalesce(exp(sum(ln(case when j.oran is not null and abs(ln(j.oran) - ln(x.factor)) < abs(ln(j.oran)) then 1 else 1/x.factor end))), 1)
+  from public.corp_splits x
+  join public.symbols s on s.id = x.symbol_id
+  left join public.eu_aday a on a.ticker = s.extra->>'eodhd'
+  left join lateral (
+    select (select (v->>'shares')::float8 from jsonb_each(a.fund->'outstandingShares'->'quarterly') q(k,v) where (v->>'dateFormatted')::date > x.date and (v->>'dateFormatted')::date <= x.date + 200 and (v->>'shares')::float8 > 0 order by (v->>'dateFormatted')::date limit 1)
+         / nullif((select (v->>'shares')::float8 from jsonb_each(a.fund->'outstandingShares'->'quarterly') q(k,v) where (v->>'dateFormatted')::date <= x.date and (v->>'dateFormatted')::date > x.date - 200 and (v->>'shares')::float8 > 0 order by (v->>'dateFormatted')::date desc limit 1),0) oran) j on true
+  where x.symbol_id = p_sid and x.date > p_d and x.kind = 'split' and coalesce(x.in_price, true) and x.factor > 0 and x.factor <> 1
+$$;
+
+
+--
+-- Name: eu_px_collect(integer); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.eu_px_collect(p_max integer DEFAULT 300) RETURNS jsonb
+    LANGUAGE plpgsql
+    AS $_$
+-- tradelab#56: gelen yanıtları daily_bars / corp_splits / corp_divs'e yazar (yalnız yeni satır; mevcut veriye dokunmaz).
+declare r record; b jsonb; m int; n_ok int := 0; n_err int := 0; bugun date := current_date;
+begin
+  for r in select f.symbol_id, f.kind, f.req_id, h.status_code, h.content, h.timed_out, h.error_msg
+           from public.eu_fetch f join net._http_response h on h.id = f.req_id and h.created >= f.fired_at - interval '2 minutes'
+           where f.durum = 'gonderildi' limit p_max loop
+    begin
+      if r.status_code = 200 and r.content ~ '^\s*\[' then
+        b := r.content::jsonb; m := 0;
+        if r.kind = 'eod' then
+          insert into public.daily_bars(symbol_id, date, open, high, low, close, adj_close, volume, split_factor, adj_factor, vol_factor)
+          select r.symbol_id, (x->>'date')::date, (x->>'open')::float8, (x->>'high')::float8, (x->>'low')::float8, (x->>'close')::float8,
+                 (x->>'adjusted_close')::float8, round(coalesce((x->>'volume')::numeric,0))::bigint, 1, 1, 1
+          from jsonb_array_elements(b) x
+          where x->>'date' ~ '^\d{4}-\d{2}-\d{2}$' and (x->>'date')::date <= bugun and extract(isodow from (x->>'date')::date) < 6
+            and (x->>'close')::float8 > 0
+          on conflict (symbol_id, date) do nothing;
+          get diagnostics m = row_count;
+          update public.symbols s set first_date = x.f, last_date = x.l
+            from (select min(date) f, max(date) l from public.daily_bars where symbol_id = r.symbol_id) x where s.id = r.symbol_id;
+        elsif r.kind = 'splits' then
+          insert into public.corp_splits(symbol_id, date, ratio, factor, kind, vol_raw)
+          select r.symbol_id, (e->>'date')::date, e->>'split',
+                 split_part(e->>'split','/',1)::float8 / nullif(split_part(e->>'split','/',2)::float8,0), public.split_kind(e->>'split'), false
+          from jsonb_array_elements(b) e
+          where e->>'date' ~ '^\d{4}-\d{2}-\d{2}$' and e->>'split' ~ '^[0-9.]+/[0-9.]+$'
+            and split_part(e->>'split','/',1)::float8 > 0 and split_part(e->>'split','/',2)::float8 > 0
+          on conflict (symbol_id, date) do nothing;
+          get diagnostics m = row_count;
+        else
+          insert into public.corp_divs(symbol_id, date, value, adj_value, currency, pay_date)
+          select r.symbol_id, (e->>'date')::date, coalesce((e->>'unadjustedValue')::float8, (e->>'value')::float8), (e->>'value')::float8, e->>'currency',
+                 case when e->>'paymentDate' ~ '^\d{4}-\d{2}-\d{2}$' then (e->>'paymentDate')::date end
+          from jsonb_array_elements(b) e
+          where e->>'date' ~ '^\d{4}-\d{2}-\d{2}$' and coalesce((e->>'value')::float8, 0) > 0
+          on conflict (symbol_id, date) do nothing;
+          get diagnostics m = row_count;
+        end if;
+        update public.eu_fetch set durum = 'bitti', n = m where symbol_id = r.symbol_id and kind = r.kind;
+        update net._http_response set content = null where id = r.req_id;  -- işlenen ham yanıt yer kaplamasın
+        n_ok := n_ok + 1;
+      else
+        update public.eu_fetch set durum = case when r.status_code in (429,500,502,503,504) or r.timed_out then 'tekrar' else 'hata' end,
+          err = coalesce(r.status_code::text,'')||' '||left(coalesce(r.error_msg, r.content, ''),120)
+          where symbol_id = r.symbol_id and kind = r.kind;
+        n_err := n_err + 1;
+      end if;
+    exception when others then
+      update public.eu_fetch set durum = 'hata', err = left(sqlerrm, 150) where symbol_id = r.symbol_id and kind = r.kind;
+      n_err := n_err + 1;
+    end;
+  end loop;
+  update public.eu_fetch f set durum = 'tekrar' where f.durum = 'gonderildi' and f.fired_at < now() - interval '30 minutes'
+    and not exists (select 1 from net._http_response h where h.id = f.req_id);
+  return jsonb_build_object('ok', n_ok, 'hata', n_err,
+    'kalan', (select count(*) from public.eu_fetch where durum in ('bekliyor','tekrar','gonderildi')));
+end $_$;
+
+
+--
+-- Name: eu_px_fire(integer); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.eu_px_fire(p_n integer DEFAULT 120) RETURNS integer
+    LANGUAGE plpgsql
+    AS $$
+-- tradelab#56: kuyruktan p_n istek gönderir (eod / splits / divs, 2000-01-01'den). Hisse başı 1 çağrı.
+declare k text; r record; n int := 0; u text;
+begin
+  select value into k from public.runner_settings where key='eodhd_api_key';
+  for r in select f.symbol_id, f.kind, s.code, s.exchange from public.eu_fetch f join public.symbols s on s.id=f.symbol_id
+           where f.durum in ('bekliyor','tekrar') order by (f.kind='eod') desc, f.symbol_id limit p_n loop
+    u := format('https://eodhd.com/api/%s/%s.%s?from=2000-01-01&fmt=json&api_token=%s',
+                case r.kind when 'eod' then 'eod' when 'splits' then 'splits' else 'div' end, r.code, r.exchange, k);
+    update public.eu_fetch set req_id = net.http_get(url := u, timeout_milliseconds := 120000), fired_at = now(), durum = 'gonderildi', err = null
+      where symbol_id = r.symbol_id and kind = r.kind;
+    n := n + 1;
+  end loop;
+  return n;
+end $$;
+
+
+--
+-- Name: eu_qa_duz_tara(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.eu_qa_duz_tara() RETURNS integer
+    LANGUAGE plpgsql
+    AS $$
+declare n int;
+begin
+  insert into public.eu_qa_sicrama(symbol_id, date, pc, c, oran, tur)
+  select symbol_id, date, pa, a, a/pa, 'duz'
+  from (select b.symbol_id, b.date, b.close*b.adj_factor a, lag(b.close*b.adj_factor) over (partition by b.symbol_id order by b.date) pa
+        from public.daily_bars b join public.symbols s on s.id=b.symbol_id
+        where s.market in ('UK hisse','Avrupa hisse') and coalesce((s.extra->>'evren')::boolean, true)) x
+  where pa > 0 and (a/pa > 1.5 or a/pa < 0.5);
+  get diagnostics n = row_count; return n;
+end $$;
+
+
+--
+-- Name: eu_qa_endeks_kur(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.eu_qa_endeks_kur() RETURNS integer
+    LANGUAGE plpgsql
+    AS $$
+declare p record; n int;
+begin
+  for p in select * from (values ('GDAXI','XETRA',40,true),('FTSE','LSE',100,false),('FCHI','PA',40,false),('AEX','AS',25,false),
+                                 ('FTSEMIB','MI',40,false),('IBEX','MC',35,false),('SSMI','SW',20,false),('OMXS30','ST',30,false)) v(kod, ex, adet, toplam) loop
+    insert into public.eu_qa_endeks_kar(kod, date, r_biz, n)
+    select p.kod, d.date, sum(d.w * d.r) / sum(d.w), count(*)
+    from (
+      select b.date, u.w,
+             case when p.toplam then (b.close*b.adj_factor) / nullif(lag(b.close*b.adj_factor) over w,0) - 1
+                  else (b.close*b.split_factor) / nullif(lag(b.close*b.split_factor) over w,0) - 1 end r,
+             lag(b.date) over w pd, u.yil
+      from (select yil, symbol_id, piyasa_degeri_usd w from (
+              select k.yil, k.symbol_id, k.piyasa_degeri_usd, row_number() over (partition by k.yil order by k.piyasa_degeri_usd desc) rn
+              from public.eu_buyukluk k join public.symbols s on s.id=k.symbol_id
+              where s.exchange=p.ex and k.evren and k.piyasa_degeri_usd > 0 and k.yil >= 2009) z where rn <= p.adet) u
+      join public.daily_bars b on b.symbol_id=u.symbol_id and b.date > make_date(u.yil,5,31) - 10 and b.date <= make_date(u.yil+1,5,31)
+      window w as (partition by u.yil, b.symbol_id order by b.date)) d
+    where d.r is not null and d.date > make_date(d.yil,5,31) and d.date - d.pd <= 5 and abs(d.r) < 0.5
+    group by d.date
+    on conflict (kod, date) do update set r_biz=excluded.r_biz, n=excluded.n;
+  end loop;
+  update public.eu_qa_endeks_kar k set r_resmi = x.r from (
+    select kod, date, close / nullif(lag(close) over (partition by kod order by date),0) - 1 r, date - lag(date) over (partition by kod order by date) g from public.eu_qa_endeks) x
+  where x.kod=k.kod and x.date=k.date and x.g <= 5;
+  get diagnostics n = row_count; return n;
+end $$;
+
+
+--
+-- Name: eu_qa_gun_kur(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.eu_qa_gun_kur() RETURNS integer
+    LANGUAGE plpgsql
+    AS $$
+declare n int;
+begin
+  insert into public.eu_qa_gun select s.exchange, b.date, count(*), count(*) filter (where coalesce(b.volume,0)=0)
+  from public.daily_bars b join public.symbols s on s.id=b.symbol_id where s.market in ('UK hisse','Avrupa hisse')
+  group by 1,2 on conflict (exchange, date) do update set n=excluded.n, n_sifir=excluded.n_sifir;
+  get diagnostics n = row_count; return n;
+end $$;
+
+
+--
+-- Name: eu_qa_ham_tara(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.eu_qa_ham_tara() RETURNS integer
+    LANGUAGE plpgsql
+    AS $$
+declare n int;
+begin
+  insert into public.eu_qa_sicrama(symbol_id, date, pc, c, oran, tur)
+  select symbol_id, date, pc, close, close/pc, 'ham'
+  from (select b.symbol_id, b.date, b.close, lag(b.close) over (partition by b.symbol_id order by b.date) pc
+        from public.daily_bars b join public.symbols s on s.id=b.symbol_id where s.market in ('UK hisse','Avrupa hisse')) x
+  where pc > 0 and (close/pc > 1.5 or close/pc < 1/1.5);
+  get diagnostics n = row_count; return n;
+end $$;
+
+
+--
+-- Name: eu_qa_rapor(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.eu_qa_rapor() RETURNS integer
+    LANGUAGE plpgsql
+    AS $$
+begin
+  insert into public.eu_qa_yil
+  select s.exchange, extract(year from b.date)::int, count(distinct b.symbol_id), count(*)
+  from public.daily_bars b join public.symbols s on s.id=b.symbol_id
+  where s.market in ('UK hisse','Avrupa hisse') and coalesce((s.extra->>'evren')::boolean, true)
+  group by 1,2 on conflict (exchange, yil) do update set hisse=excluded.hisse, satir=excluded.satir;
+  insert into public.eu_qa_getiri
+  select symbol_id, y, max(a) filter (where rl=1) / nullif(max(a) filter (where rf=1),0) - 1, percentile_cont(0.5) within group (order by nom)
+  from (select b.symbol_id, extract(year from b.date)::int y, b.close*b.adj_factor a, b.close*b.volume*coalesce(b.vol_factor,1)*coalesce(b.split_factor,1) nom,
+               row_number() over (partition by b.symbol_id, extract(year from b.date) order by b.date) rf,
+               row_number() over (partition by b.symbol_id, extract(year from b.date) order by b.date desc) rl
+        from public.daily_bars b join public.symbols s on s.id=b.symbol_id
+        where s.market in ('UK hisse','Avrupa hisse') and coalesce((s.extra->>'evren')::boolean, true)) x
+  group by 1,2 on conflict (symbol_id, yil) do update set getiri=excluded.getiri, nom_med=excluded.nom_med;
+  return 1;
+end $$;
+
+
+--
+-- Name: eu_qa_sinif_kur(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.eu_qa_sinif_kur() RETURNS integer
+    LANGUAGE plpgsql
+    AS $$
+declare p record; n int := 0;
+begin
+  for p in with s as (select id, exchange, first_date f, last_date l, split_part(public.eu_ad_norm(name),' ',1) t from public.symbols
+                      where market in ('UK hisse','Avrupa hisse') and first_date is not null)
+           select a.id a, b.id b from s a join s b on a.exchange=b.exchange and a.t=b.t and a.id<b.id and length(a.t)>=4
+             and least(a.l,b.l) - greatest(a.f,b.f) >= 60 loop
+    insert into public.eu_qa_sinif
+    select p.a, p.b, count(ra), corr(ra, rb), percentile_cont(0.5) within group (order by va), percentile_cont(0.5) within group (order by vb)
+    from (select ln(ca / lag(ca) over w) ra, ln(cb / lag(cb) over w) rb, va, vb
+          from (select ba.date, ba.close ca, bb.close cb, ba.close*coalesce(ba.volume,0) va, bb.close*coalesce(bb.volume,0) vb
+                from public.daily_bars ba join public.daily_bars bb on bb.symbol_id=p.b and bb.date=ba.date
+                where ba.symbol_id=p.a and ba.close>0 and bb.close>0 order by ba.date desc limit 251) x
+          window w as (order by date)) y
+    on conflict do nothing;
+    n := n + 1;
+  end loop;
+  return n;
+end $$;
+
+
+--
+-- Name: eu_sicrama_onar(bigint); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.eu_sicrama_onar(p_sid bigint) RETURNS integer
+    LANGUAGE plpgsql
+    AS $$
+declare d date[]; c float8[]; n int; i int := 2; j int; s int; r float8; ex text; k float8; adet int := 0; it int := 0;
+begin
+  select exchange into ex from public.symbols where id = p_sid;
+  loop
+    it := it + 1; exit when it > 60;
+    select array_agg(date order by date), array_agg(close order by date) into d, c from public.daily_bars where symbol_id = p_sid and close > 0;
+    n := coalesce(array_length(d,1),0);
+    -- sıradaki ×100 sıçramayı bul
+    s := 0;
+    while i <= n loop
+      r := ln(c[i]/c[i-1]);
+      if abs(r - ln(100)) < 0.25 then s := 1; exit; elsif abs(r + ln(100)) < 0.25 then s := -1; exit; end if;
+      i := i + 1;
+    end loop;
+    exit when s = 0;
+    -- split ile açıklanıyor mu (±5 gün)
+    if exists (select 1 from public.corp_splits x where x.symbol_id = p_sid and x.factor > 0 and abs(x.date - d[i]) <= 7
+               and abs(ln(c[i]/c[i-1]) + ln(x.factor)) < 0.35) then
+      i := i + 1; continue;
+    end if;
+    -- 15 bar içinde geri dönüş
+    j := null;
+    for m in i+1 .. least(n, i+15) loop
+      if abs(ln(c[m]/c[m-1]) + s*ln(100)) < 0.25 then j := m; exit; end if;
+    end loop;
+    if j is not null then
+      k := power(100, -s);
+      update public.daily_bars set open=open*k, high=high*k, low=low*k, close=close*k, adj_close=adj_close*k
+        where symbol_id = p_sid and date >= d[i] and date < d[j];
+      insert into public.eu_onar_log(symbol_id, d1, d2, tur, carpan) values (p_sid, d[i], d[j-1], 'kisa_sicrama', k);
+    elsif ex = 'LSE' then
+      k := power(100, s);
+      update public.daily_bars set open=open*k, high=high*k, low=low*k, close=close*k, adj_close=adj_close*k
+        where symbol_id = p_sid and date < d[i];
+      insert into public.eu_onar_log(symbol_id, d1, d2, tur, carpan) values (p_sid, d[1], d[i-1], 'birim_degisimi', k);
+    else
+      insert into public.corp_fix(symbol_id, date, factor, kaynak) values (p_sid, d[i], power(100, -s), 'tradelab#56 otomatik: ham fiyatta x100 sıçrama, EODHD split listesinde yok')
+        on conflict do nothing;
+      insert into public.eu_onar_log(symbol_id, d1, d2, tur, carpan) values (p_sid, d[i], d[i], 'eksik_split', power(100, -s));
+      i := i + 1;
+    end if;
+    adet := adet + 1;
+  end loop;
+  return adet;
+end $$;
+
+
+--
+-- Name: eu_sicrama_onar_hepsi(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.eu_sicrama_onar_hepsi() RETURNS jsonb
+    LANGUAGE plpgsql
+    AS $$
+declare r record; n int := 0; t int := 0;
+begin
+  for r in select distinct symbol_id from public.eu_qa_sicrama where abs(abs(ln(oran)) - ln(100)) < 0.25 loop
+    t := t + public.eu_sicrama_onar(r.symbol_id); n := n + 1;
+  end loop;
+  return jsonb_build_object('hisse', n, 'onarim', t);
+end $$;
+
+
+--
 -- Name: evds_collect(); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -14014,6 +14548,282 @@ CREATE TABLE public.eps_hist (
 
 
 --
+-- Name: eu_aday; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.eu_aday (
+    ticker text NOT NULL,
+    borsa text NOT NULL,
+    kod text NOT NULL,
+    ad text,
+    isin text,
+    para text,
+    durum_liste text NOT NULL,
+    ad_fon_benzeri boolean,
+    req_id bigint,
+    fired_at timestamp with time zone,
+    durum text DEFAULT 'bekliyor'::text NOT NULL,
+    hata text,
+    fund jsonb,
+    alindi timestamp with time zone,
+    karar text,
+    neden text
+);
+
+
+--
+-- Name: TABLE eu_aday; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.eu_aday IS 'Avrupa hisse evreni adayları ve EODHD fundamentals ham yanıtı (kart tradelab#56). Geçici çalışma tablosu.';
+
+
+--
+-- Name: eu_bilanco; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.eu_bilanco (
+    symbol_id bigint NOT NULL,
+    tarih date NOT NULL,
+    donem date,
+    zaman text,
+    kaynak text DEFAULT 'EODHD Earnings::History'::text
+);
+
+
+--
+-- Name: TABLE eu_bilanco; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.eu_bilanco IS 'Avrupa/UK hisseleri geçmiş bilanço açıklama tarihleri (EODHD fundamentals Earnings::History.reportDate). Açıklama tarihi dönem sonuyla aynı ya da dönemden önce olan kayıtlar alınmadı. tradelab#56';
+
+
+--
+-- Name: eu_buyukluk; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.eu_buyukluk (
+    yil integer NOT NULL,
+    symbol_id bigint NOT NULL,
+    tarih date,
+    kapanis double precision,
+    para text,
+    kapanis_usd double precision,
+    pay double precision,
+    pay_tarihi date,
+    piyasa_degeri_usd double precision,
+    nom_hacim20_usd double precision,
+    evren boolean
+);
+
+
+--
+-- Name: TABLE eu_buyukluk; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.eu_buyukluk IS 'Avrupa/UK hisseleri: her yıl mayıs sonu (31 Mayıs ve öncesindeki son işlem günü, en çok 10 gün önce) ham kapanış, o tarihteki pay sayısı (EODHD outstandingShares çeyreklik, son 18 ay; EODHD çoğu hissede sonraki bölünmelere göre düzelttiği için eu_pay_carpan ile o günün pay sayısına çevrildi; çarpan güvenilmezse boş), piyasa değeri USD (1 trilyon $ üstü boş), son 20 işlem günü ortalama nominal hacim USD. GBX /100. evren=false: hariç hisse. tradelab#56';
+
+
+--
+-- Name: eu_fetch; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.eu_fetch (
+    symbol_id bigint NOT NULL,
+    kind text NOT NULL,
+    req_id bigint,
+    fired_at timestamp with time zone,
+    durum text DEFAULT 'bekliyor'::text NOT NULL,
+    n integer,
+    err text
+);
+
+
+--
+-- Name: TABLE eu_fetch; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.eu_fetch IS 'Avrupa fiyat/split/temettü indirme kuyruğu (tradelab#56). Geçici.';
+
+
+--
+-- Name: eu_onar_log; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.eu_onar_log (
+    symbol_id bigint,
+    d1 date,
+    d2 date,
+    tur text,
+    carpan double precision,
+    at timestamp with time zone DEFAULT now()
+);
+
+
+--
+-- Name: TABLE eu_onar_log; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.eu_onar_log IS 'tradelab#56: ×100 sıçrama onarımları (kisa_sicrama: aradaki barlar ölçeklendi; birim_degisimi: LSE pence/sterlin, önceki segment ölçeklendi; eksik_split: corp_fix eklendi).';
+
+
+--
+-- Name: eu_qa_endeks; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.eu_qa_endeks (
+    kod text NOT NULL,
+    date date NOT NULL,
+    close double precision
+);
+
+
+--
+-- Name: TABLE eu_qa_endeks; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.eu_qa_endeks IS 'tradelab#56 sağlama: resmi endeks kapanışları (EODHD INDX). Geçici.';
+
+
+--
+-- Name: eu_qa_endeks_kar; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.eu_qa_endeks_kar (
+    kod text NOT NULL,
+    date date NOT NULL,
+    r_biz double precision,
+    r_resmi double precision,
+    n integer
+);
+
+
+--
+-- Name: eu_qa_getiri; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.eu_qa_getiri (
+    symbol_id bigint NOT NULL,
+    yil integer NOT NULL,
+    getiri double precision,
+    nom_med double precision
+);
+
+
+--
+-- Name: eu_qa_gun; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.eu_qa_gun (
+    exchange text NOT NULL,
+    date date NOT NULL,
+    n integer,
+    n_sifir integer
+);
+
+
+--
+-- Name: TABLE eu_qa_gun; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.eu_qa_gun IS 'tradelab#56 QA: borsa × gün bar sayısı ve sıfır hacimli bar sayısı (tatil sahte barı taraması). Geçici.';
+
+
+--
+-- Name: eu_qa_likit; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.eu_qa_likit (
+    symbol_id bigint NOT NULL,
+    date date NOT NULL,
+    oran double precision,
+    nom_usd double precision,
+    geri boolean,
+    spl boolean
+);
+
+
+--
+-- Name: eu_qa_sicrama; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.eu_qa_sicrama (
+    symbol_id bigint,
+    date date,
+    pc double precision,
+    c double precision,
+    oran double precision,
+    tur text
+);
+
+
+--
+-- Name: TABLE eu_qa_sicrama; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.eu_qa_sicrama IS 'tradelab#56 QA: ham kapanışta günlük büyük sıçramalar (birim/bölünme taraması). Geçici.';
+
+
+--
+-- Name: eu_qa_sinif; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.eu_qa_sinif (
+    a bigint NOT NULL,
+    b bigint NOT NULL,
+    n integer,
+    kor double precision,
+    nom_a double precision,
+    nom_b double precision
+);
+
+
+--
+-- Name: TABLE eu_qa_sinif; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.eu_qa_sinif IS 'tradelab#56: aynı borsa + aynı ilk ad kelimesi olan hisse çiftleri; ortak son 250 günde getiri korelasyonu ve medyan nominal hacim (pay sınıfı/ikinci hat tekrarı taraması). Geçici.';
+
+
+--
+-- Name: eu_qa_tick; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.eu_qa_tick (
+    symbol_id bigint,
+    d1 date,
+    d2 date
+);
+
+
+--
+-- Name: eu_qa_yahoo; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.eu_qa_yahoo (
+    symbol_id bigint NOT NULL,
+    date date NOT NULL,
+    ysym text,
+    req_id bigint,
+    y_close double precision,
+    biz double precision,
+    durum text
+);
+
+
+--
+-- Name: eu_qa_yil; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.eu_qa_yil (
+    exchange text NOT NULL,
+    yil integer NOT NULL,
+    hisse integer,
+    satir bigint
+);
+
+
+--
 -- Name: evds_istek; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -14616,8 +15426,8 @@ CREATE TABLE public.symbols (
     first_date date,
     last_date date,
     extra jsonb DEFAULT '{}'::jsonb NOT NULL,
-    CONSTRAINT symbols_exchange_check CHECK ((exchange = ANY (ARRAY['US'::text, 'IS'::text, 'FOREX'::text, 'COMM'::text, 'INDX'::text]))),
-    CONSTRAINT symbols_market_check CHECK ((market = ANY (ARRAY['ABD hisse'::text, 'BIST hisse'::text, 'FX'::text, 'Vadeli'::text, 'Endeks'::text]))),
+    CONSTRAINT symbols_exchange_check CHECK ((exchange = ANY (ARRAY['US'::text, 'IS'::text, 'FOREX'::text, 'COMM'::text, 'INDX'::text, 'LSE'::text, 'XETRA'::text, 'PA'::text, 'AS'::text, 'MI'::text, 'MC'::text, 'SW'::text, 'ST'::text]))),
+    CONSTRAINT symbols_market_check CHECK ((market = ANY (ARRAY['ABD hisse'::text, 'BIST hisse'::text, 'FX'::text, 'Vadeli'::text, 'Endeks'::text, 'UK hisse'::text, 'Avrupa hisse'::text]))),
     CONSTRAINT symbols_type_check CHECK ((type = ANY (ARRAY['hisse'::text, 'ETF'::text, 'endeks'::text, 'döviz'::text, 'vadeli'::text])))
 );
 
@@ -16103,6 +16913,102 @@ ALTER TABLE ONLY public.eps_hist
 
 
 --
+-- Name: eu_aday eu_aday_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.eu_aday
+    ADD CONSTRAINT eu_aday_pkey PRIMARY KEY (ticker);
+
+
+--
+-- Name: eu_bilanco eu_bilanco_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.eu_bilanco
+    ADD CONSTRAINT eu_bilanco_pkey PRIMARY KEY (symbol_id, tarih);
+
+
+--
+-- Name: eu_buyukluk eu_buyukluk_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.eu_buyukluk
+    ADD CONSTRAINT eu_buyukluk_pkey PRIMARY KEY (yil, symbol_id);
+
+
+--
+-- Name: eu_fetch eu_fetch_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.eu_fetch
+    ADD CONSTRAINT eu_fetch_pkey PRIMARY KEY (symbol_id, kind);
+
+
+--
+-- Name: eu_qa_endeks_kar eu_qa_endeks_kar_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.eu_qa_endeks_kar
+    ADD CONSTRAINT eu_qa_endeks_kar_pkey PRIMARY KEY (kod, date);
+
+
+--
+-- Name: eu_qa_endeks eu_qa_endeks_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.eu_qa_endeks
+    ADD CONSTRAINT eu_qa_endeks_pkey PRIMARY KEY (kod, date);
+
+
+--
+-- Name: eu_qa_getiri eu_qa_getiri_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.eu_qa_getiri
+    ADD CONSTRAINT eu_qa_getiri_pkey PRIMARY KEY (symbol_id, yil);
+
+
+--
+-- Name: eu_qa_gun eu_qa_gun_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.eu_qa_gun
+    ADD CONSTRAINT eu_qa_gun_pkey PRIMARY KEY (exchange, date);
+
+
+--
+-- Name: eu_qa_likit eu_qa_likit_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.eu_qa_likit
+    ADD CONSTRAINT eu_qa_likit_pkey PRIMARY KEY (symbol_id, date);
+
+
+--
+-- Name: eu_qa_sinif eu_qa_sinif_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.eu_qa_sinif
+    ADD CONSTRAINT eu_qa_sinif_pkey PRIMARY KEY (a, b);
+
+
+--
+-- Name: eu_qa_yahoo eu_qa_yahoo_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.eu_qa_yahoo
+    ADD CONSTRAINT eu_qa_yahoo_pkey PRIMARY KEY (symbol_id, date);
+
+
+--
+-- Name: eu_qa_yil eu_qa_yil_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.eu_qa_yil
+    ADD CONSTRAINT eu_qa_yil_pkey PRIMARY KEY (exchange, yil);
+
+
+--
 -- Name: evds_istek evds_istek_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -16756,6 +17662,13 @@ CREATE UNIQUE INDEX eodhd_ipo_u ON public.eodhd_ipo USING btree (code, COALESCE(
 
 
 --
+-- Name: eu_qa_sicrama_i; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX eu_qa_sicrama_i ON public.eu_qa_sicrama USING btree (symbol_id, tur, date);
+
+
+--
 -- Name: events_symbol_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -17110,6 +18023,96 @@ ALTER TABLE public.eodhd_ipo ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.eps_hist ENABLE ROW LEVEL SECURITY;
 
 --
+-- Name: eu_aday; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.eu_aday ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: eu_bilanco; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.eu_bilanco ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: eu_buyukluk; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.eu_buyukluk ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: eu_fetch; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.eu_fetch ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: eu_onar_log; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.eu_onar_log ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: eu_qa_endeks; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.eu_qa_endeks ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: eu_qa_endeks_kar; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.eu_qa_endeks_kar ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: eu_qa_getiri; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.eu_qa_getiri ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: eu_qa_gun; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.eu_qa_gun ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: eu_qa_likit; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.eu_qa_likit ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: eu_qa_sicrama; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.eu_qa_sicrama ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: eu_qa_sinif; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.eu_qa_sinif ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: eu_qa_tick; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.eu_qa_tick ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: eu_qa_yahoo; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.eu_qa_yahoo ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: eu_qa_yil; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.eu_qa_yil ENABLE ROW LEVEL SECURITY;
+
+--
 -- Name: evds_istek; Type: ROW SECURITY; Schema: public; Owner: -
 --
 
@@ -17235,6 +18238,20 @@ CREATE POLICY kapi_oku ON public.corp_splits FOR SELECT TO tradelab_reader USING
 --
 
 CREATE POLICY kapi_oku ON public.daily_bars FOR SELECT TO tradelab_reader USING (true);
+
+
+--
+-- Name: eu_bilanco kapi_oku; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY kapi_oku ON public.eu_bilanco FOR SELECT TO tradelab_reader USING (true);
+
+
+--
+-- Name: eu_buyukluk kapi_oku; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY kapi_oku ON public.eu_buyukluk FOR SELECT TO tradelab_reader USING (true);
 
 
 --

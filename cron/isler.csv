@@ -81,6 +81,8 @@ tr-pd-collect-a,33-59/2 7 * * 6,t,set statement_timeout=0; select public.tr_pd_c
 tr-pd-collect-b,1-45/2 8 * * 6,t,set statement_timeout=0; select public.tr_pd_collect()
 tr-pd-fire-a,32-58/2 7 * * 6,t,"call public.tr_pd_fire(35, 3)"
 tr-pd-fire-b,0-30/2 8 * * 6,t,"call public.tr_pd_fire(35, 3)"
+vf-eu-daily-bars,0 22 18 12 *,t,vacuum full public.daily_bars
+vf-eu-http,30 22 18 12 *,t,vacuum full net._http_response
 vix-collect-1,35 22 * * 1-5,t,select public.vix_collect()
 vix-collect-2,5 6 * * 2-6,t,select public.vix_collect()
 vix-fire-1,30 22 * * 1-5,t,select public.vix_fire()
