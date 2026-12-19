@@ -872,6 +872,37 @@ end $$;
 
 
 --
+-- Name: bist_fund_adim(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.bist_fund_adim() RETURNS jsonb
+    LANGUAGE plpgsql
+    AS $$
+-- Kart tradelab#57: BIST EODHD fundamentals (Earnings::History, outstandingShares). Geçici iş.
+declare k text; r record; n_ok int:=0;
+begin
+  for r in select b.symbol_id, h.status_code, h.content, h.error_msg, h.timed_out from bist_fund b
+           join net._http_response h on h.id=b.req_id and h.created >= b.fired_at - interval '2 minutes' where b.durum='gonderildi' loop
+    if r.status_code=200 and r.content ~ '^\s*\{' then
+      update bist_fund set fund=r.content::jsonb, durum='bitti', alindi=now() where symbol_id=r.symbol_id; n_ok:=n_ok+1;
+    else
+      update bist_fund set durum = case when r.status_code in (429,500,502,503,504) or r.timed_out then 'tekrar' else 'hata' end,
+        hata = coalesce(r.status_code::text,'')||' '||left(coalesce(r.error_msg, r.content,''),120) where symbol_id=r.symbol_id;
+    end if;
+  end loop;
+  update bist_fund set durum='tekrar' where durum='gonderildi' and fired_at < now()-interval '30 minutes';
+  select value into k from runner_settings where key='eodhd_api_key';
+  for r in select symbol_id, ticker from bist_fund where durum in ('bekliyor','tekrar') order by symbol_id limit 150 loop
+    update bist_fund set req_id = net.http_get('https://eodhd.com/api/fundamentals/'||r.ticker
+      ||'?filter=General::Code,General::ISIN,General::IsDelisted,Earnings::History,outstandingShares,SharesStats&fmt=json&api_token='||k, timeout_milliseconds=>60000),
+      fired_at=now(), durum='gonderildi' where symbol_id=r.symbol_id;
+  end loop;
+  if not exists (select 1 from bist_fund where durum in ('bekliyor','tekrar','gonderildi')) then perform cron.unschedule('bist-fund'); end if;
+  return jsonb_build_object('ok',n_ok);
+end $$;
+
+
+--
 -- Name: bt_av_bam(text); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -2289,6 +2320,296 @@ end $$;
 
 
 --
+-- Name: ds_bilanco_kur(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.ds_bilanco_kur() RETURNS integer
+    LANGUAGE plpgsql
+    AS $$
+declare n int;
+begin
+  insert into ds_bilanco (permaticker, e, kaynak)
+  with gun as materialized (select distinct date d from sh_sep where permaticker = (select permaticker from sh_tickers2 where ticker='AAPL' and not isdelisted limit 1) and date >= '2024-06-01'),
+  f as (
+    select k.permaticker, (k.kabul at time zone 'America/New_York') t from kazanc_8k k where k.maddeler like '%2.02%' and k.permaticker is not null
+    union
+    select k.permaticker, (k.kabul at time zone 'America/New_York') t from ds_8k_ek k where k.maddeler like '%2.02%' and k.permaticker is not null
+    union
+    select t.permaticker, b.kabul from kazanc_bulten_8k b join sh_tickers2 t on t.cik=b.cik where b.maddeler like '%2.02%' and b.kabul >= '2024-06-01' and t.permaticker is not null),
+  g as (select f.permaticker, (select min(gun.d) from gun where gun.d >= f.t::date + case when f.t::time >= '16:00' then 1 else 0 end) e from f where f.t >= '2024-06-01')
+  select permaticker, e, '8k' from g where e is not null
+  on conflict do nothing;
+  get diagnostics n = row_count; return n;
+end $$;
+
+
+--
+-- Name: ds_gece_p(); Type: PROCEDURE; Schema: public; Owner: -
+--
+
+CREATE PROCEDURE public.ds_gece_p()
+    LANGUAGE plpgsql
+    AS $$
+-- tradelab #58: gece işi. Sharadar güncellemesinden sonra cron ile 2 dakikada bir çağrılır; 95 sn sınırlı, iş bitince durur.
+declare t0 timestamptz := clock_timestamp(); r record; i int := 0; s jsonb;
+begin
+  if exists (select 1 from ds_calisma where gun=current_date and sonuc is not null) then return; end if;
+  if not exists (select 1 from ds_calisma where gun=current_date) then
+    insert into ds_calisma (gun, basla) values (current_date, now());
+    insert into ds_kuyruk (permaticker) select distinct permaticker from us_univ where year >= 2024 and tier in ('mid','small','micro') on conflict do nothing;
+    commit;
+  end if;
+  for r in select permaticker from ds_kuyruk where bitti is distinct from current_date order by permaticker loop
+    perform ds_hisse_yenile(r.permaticker);
+    update ds_kuyruk set bitti=current_date where permaticker=r.permaticker;
+    i := i + 1;
+    if i % 50 = 0 then commit; end if;
+    if clock_timestamp() - t0 > interval '95 seconds' then commit; return; end if;
+  end loop;
+  commit;
+  update ds_calisma set tarama_bitti=now() where gun=current_date; commit;
+  perform ds_grup_kur(current_date - 20);
+  perform ds_bilanco_kur();
+  perform ds_takvim_collect();
+  s := ds_sonuc();
+  update ds_calisma set sonuc=s where gun=current_date;
+  commit;
+end $$;
+
+
+--
+-- Name: ds_grup_kur(date); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.ds_grup_kur(p_bas date DEFAULT '2026-01-01'::date) RETURNS integer
+    LANGUAGE plpgsql
+    AS $$
+declare n int;
+begin
+  insert into ds_grup (tier, d, r, n)
+  with m as (select u.permaticker, u.tier, u.rank_date,
+               coalesce(lead(u.rank_date) over (partition by u.permaticker order by u.year), '9999-12-31') sonraki_yil, u.cikis, u.year
+             from us_univ u),
+  yil as (select year, rank_date, lead(rank_date) over (order by year) bit from (select distinct year, rank_date from us_univ) z),
+  uye as (select u.permaticker, u.tier, y.rank_date bas, coalesce(y.bit, '9999-12-31') bit, u.cikis
+          from us_univ u join yil y on y.year=u.year where coalesce(y.bit,'9999-12-31') > p_bas),
+  p as (select s.permaticker, s.date, s.closeadj / lag(s.closeadj) over (partition by s.permaticker order by s.date) - 1 g
+        from sh_sep s where s.date >= p_bas - 10 and s.closeadj > 0 and s.permaticker in (select permaticker from uye))
+  select x.tier, p.date, avg(p.g), count(*)
+  from p join uye x on x.permaticker=p.permaticker and p.date > x.bas and p.date <= x.bit and (x.cikis is null or p.date < x.cikis)
+  where p.date >= p_bas and p.g is not null
+  group by 1,2
+  on conflict (tier, d) do update set r=excluded.r, n=excluded.n;
+  get diagnostics n = row_count; return n;
+end $$;
+
+
+--
+-- Name: ds_hisse(bigint); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.ds_hisse(v bigint) RETURNS integer
+    LANGUAGE plpgsql
+    AS $$
+-- tradelab #58: TradeLab csd4_fill mantığı (yalnız tarama kısmı), 2025-01-01 sonrası adaylar
+declare n int;
+begin
+  insert into ds_ham (permaticker,d,o,h,l,c,pc,atr,rvol,seviye,n_dip,dipler,ma200,ma200p,cr20,x10,tekrar,c11,ndown,hi252,lo252,hesap)
+  with b as materialized (select date, open*closeadj/close o, high*closeadj/close h, low*closeadj/close l, closeadj c, volume vol
+       from sh_sep where permaticker = v and close > 0 and closeadj > 0 and date >= '2022-06-01'),
+  r as materialized (select *, row_number() over (order by date) rn, lag(c) over (order by date) pc from b),
+  r2 as (select *, avg(greatest(h-l, abs(h-pc), abs(l-pc))) over (order by rn rows between 19 preceding and current row) atr20,
+        avg(c) over (order by rn rows between 199 preceding and current row) ma200,
+        case when c < pc then 1 else 0 end dn from r),
+  u as materialized (select *, lag(atr20) over (order by rn) atrp, lag(ma200, 60) over (order by rn) ma200p,
+        avg(vol) over (order by rn rows between 20 preceding and 1 preceding) v20,
+        min(l) over (order by rn rows between 5 preceding and 1 preceding) lmin_once, min(l) over (order by rn rows between 1 following and 5 following) lmin_sonra,
+        max(c) over (order by rn rows between 20 preceding and 1 preceding) / nullif(min(c) over (order by rn rows between 20 preceding and 1 preceding), 0) - 1 cr20,
+        lead(date, 10) over (order by rn) x10, lag(c, 11) over (order by rn) c11,
+        sum(dn) over (order by rn rows between 10 preceding and 1 preceding) ndown,
+        max(c) over (order by rn rows between 252 preceding and 1 preceding) hi252, min(c) over (order by rn rows between 252 preceding and 1 preceding) lo252 from r2),
+  piv as materialized (select rn, date, l from u where l < lmin_once and l < lmin_sonra),
+  cand as materialized (select * from u where date >= '2024-10-01' and v20 > 0 and vol/v20 >= 2 and atrp > 0 and rn > 270),
+  bant as (select c.rn crn, a.rn arn, a.l al, m.rn mrn, m.date mdate, lag(m.rn) over (partition by c.rn, a.rn order by m.rn) prn
+           from cand c join piv a on a.rn between c.rn - 250 and c.rn - 6
+           join piv m on m.rn between c.rn - 250 and c.rn - 6 and m.l between a.l and a.l + 0.5 * c.atrp),
+  kume as (select crn, arn, max(al) seviye, count(*) filter (where prn is null or mrn - prn >= 10) n_dip, array_agg(mdate order by mrn) dipler, min(mrn) ilk_rn
+           from bant group by crn, arn),
+  uygun as (select k.crn, k.seviye, k.n_dip, k.dipler, c.*,
+                   row_number() over (partition by k.crn order by k.seviye desc) sira from kume k join cand c on c.rn = k.crn
+            where k.n_dip >= 3 and c.pc > k.seviye and c.l <= k.seviye - c.atrp and c.l >= k.seviye - 3 * c.atrp
+              and not exists (select 1 from u x where x.rn >= k.ilk_rn and x.rn < k.crn and x.l < k.seviye)),
+  g1 as (select *, lag(crn) over (order by crn) onceki from uygun where sira = 1)
+  select v, g.date, g.o, g.h, g.l, g.c, g.pc, g.atrp, g.vol/g.v20, g.seviye, g.n_dip::int, g.dipler, g.ma200, g.ma200p, g.cr20, g.x10,
+         coalesce(g.crn - g.onceki <= 20, false), g.c11, g.ndown::int, g.hi252, g.lo252, now()
+  from g1 g where g.date >= '2025-01-01'
+  on conflict (permaticker, d) do update set o=excluded.o,h=excluded.h,l=excluded.l,c=excluded.c,pc=excluded.pc,atr=excluded.atr,rvol=excluded.rvol,
+    seviye=excluded.seviye,n_dip=excluded.n_dip,dipler=excluded.dipler,ma200=excluded.ma200,ma200p=excluded.ma200p,cr20=excluded.cr20,x10=excluded.x10,
+    tekrar=excluded.tekrar,c11=excluded.c11,ndown=excluded.ndown,hi252=excluded.hi252,lo252=excluded.lo252,hesap=now();
+  get diagnostics n = row_count;
+  return n;
+end $$;
+
+
+--
+-- Name: ds_hisse_yenile(bigint); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.ds_hisse_yenile(v bigint) RETURNS integer
+    LANGUAGE plpgsql
+    AS $$
+begin
+  perform public.yonetim_sil('ds_ham', format('permaticker=%s', v));
+  return ds_hisse(v);
+end $$;
+
+
+--
+-- Name: ds_sec_collect(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.ds_sec_collect() RETURNS jsonb
+    LANGUAGE plpgsql
+    AS $$
+declare r record; j jsonb; n int := 0; m int;
+begin
+  for r in select q.cik, q.permaticker, h.status_code, h.content from ds_sec_istek q join net._http_response h on h.id=q.req and h.created >= q.at - interval '2 minutes' where q.durum='gonderildi' loop
+    begin
+      if r.status_code = 200 and left(r.content,1) = '{' then
+        j := r.content::jsonb->'filings'->'recent';
+        insert into ds_8k_ek (acc, cik, permaticker, form, dosya_gunu, kabul, maddeler)
+        select j->'accessionNumber'->>(i::int-1), r.cik, r.permaticker, f, (j->'filingDate'->>(i::int-1))::date,
+               (j->'acceptanceDateTime'->>(i::int-1))::timestamptz, j->'items'->>(i::int-1)
+        from jsonb_array_elements_text(j->'form') with ordinality t(f,i)
+        where f in ('8-K','8-K/A') and (j->'items'->>(i::int-1)) like '%2.02%' and (j->'filingDate'->>(i::int-1))::date >= '2024-06-01'
+        on conflict (acc) do nothing;
+        get diagnostics m = row_count; n := n + m;
+        update ds_sec_istek set durum='bitti' where cik=r.cik;
+      else
+        update ds_sec_istek set durum = case when r.status_code in (429,500,502,503) then 'tekrar' else 'hata' end, hata=coalesce(r.status_code::text,'') where cik=r.cik;
+      end if;
+    exception when others then update ds_sec_istek set durum='hata', hata=left(sqlerrm,150) where cik=r.cik;
+    end;
+  end loop;
+  return jsonb_build_object('yeni', n, 'durum', (select jsonb_object_agg(durum, c) from (select durum, count(*) c from ds_sec_istek group by 1) z));
+end $$;
+
+
+--
+-- Name: ds_sec_fire(integer); Type: PROCEDURE; Schema: public; Owner: -
+--
+
+CREATE PROCEDURE public.ds_sec_fire(IN p_max integer DEFAULT 400)
+    LANGUAGE plpgsql
+    AS $$
+declare ua text; r record; i int := 0;
+begin
+  select value into ua from runner_settings where key = 'sec_ua';
+  for r in select cik from ds_sec_istek where durum in ('bekliyor','tekrar') order by cik limit p_max loop
+    update ds_sec_istek set req = net.http_get('https://data.sec.gov/submissions/CIK'||lpad(r.cik::text,10,'0')||'.json',
+        headers := jsonb_build_object('User-Agent', ua), timeout_milliseconds := 30000), at = now(), durum = 'gonderildi', hata = null where cik = r.cik;
+    i := i + 1;
+    if i % 8 = 0 then commit; perform pg_sleep(1.1); end if;
+  end loop;
+  commit;
+end $$;
+
+
+--
+-- Name: ds_sonuc(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.ds_sonuc() RETURNS jsonb
+    LANGUAGE plpgsql
+    AS $$
+-- tradelab #58: ds_ham → ds_sinyal. Yeni sinyal eklenir; eski satırlar güncellenir, silinmez.
+declare n_yeni int; n_gun int; n_fiyat int;
+begin
+  insert into ds_sinyal (permaticker, gun, ticker, sirket, sektor, grup, seviye, giris, puan, elendi, pespese, atr3, hacim5, toparlama, ust52, endeks, gradual, bilanco_belirsiz, bilanco_10gun)
+  select x.permaticker, x.d, t.ticker, t.name, t.sector, x.grp, x.seviye, x.c, x.puan, x.elendi, x.pespese, x.atr3, x.hacim5, coalesce(x.toparlama,false), coalesce(x.ust52,false), x.endeks, x.gradual, x.belirsiz, false
+  from ds_hesap x left join sh_tickers2 t on t.permaticker=x.permaticker
+  where x.kural and not x.bil and x.bil_veri
+  on conflict (permaticker, gun) do nothing;
+  get diagnostics n_yeni = row_count;
+  update ds_sinyal s set seviye=x.seviye, giris=x.c, puan=x.puan, elendi=x.elendi, pespese=x.pespese, atr3=x.atr3, hacim5=x.hacim5,
+     toparlama=coalesce(x.toparlama,false), ust52=coalesce(x.ust52,false), endeks=x.endeks, gradual=x.gradual, bilanco_belirsiz=x.belirsiz,
+     bilanco_10gun = s.bilanco_10gun or x.bil, guncellendi=now()
+  from ds_hesap x where x.permaticker=s.permaticker and x.d=s.gun;
+  get diagnostics n_gun = row_count;
+  update ds_sinyal s set
+     geri_alma_gun = (select min(k.n) from (select row_number() over (order by p.date) - 1 n, p.closeadj from sh_sep p where p.permaticker=s.permaticker and p.date >= s.gun) k where k.closeadj > s.seviye),
+     getiri = (select p.closeadj from sh_sep p where p.permaticker=s.permaticker and p.date >= s.gun order by p.date desc limit 1) / s.giris - 1,
+     son_fiyat_gunu = (select max(p.date) from sh_sep p where p.permaticker=s.permaticker and p.date >= s.gun);
+  get diagnostics n_fiyat = row_count;
+  return jsonb_build_object('yeni', n_yeni, 'guncel', n_gun, 'fiyat', n_fiyat);
+end $$;
+
+
+--
+-- Name: ds_takvim_collect(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.ds_takvim_collect() RETURNS integer
+    LANGUAGE plpgsql
+    AS $_$
+-- son başarılı EODHD takvim yanıtı: bugünden sonraki eodhd satırları yenilenir
+declare q record; n int := 0;
+begin
+  select i.id, h.status_code, h.content, h.error_msg into q from ds_istek i join net._http_response h on h.id=i.req and h.created >= i.at - interval '2 minutes'
+   where i.tur='eodhd_takvim' and i.durum='gonderildi' order by i.id desc limit 1;
+  if q.id is null then return -1; end if;
+  if q.status_code = 200 and q.content ~ '^\s*\{' then
+    perform public.yonetim_sil('ds_bilanco', $$kaynak='eodhd' and e >= current_date$$);
+    insert into ds_bilanco (permaticker, e, kaynak)
+    with x as (select split_part(j->>'code','.',1) kod, (j->>'report_date')::date rd, j->>'before_after_market' z
+               from jsonb_array_elements((q.content::jsonb)->'earnings') j where j->>'code' like '%.US' and j->>'report_date' is not null),
+    p as (select distinct on (x.kod, x.rd) t.permaticker,
+            case when x.z ilike 'after%' then (case extract(isodow from x.rd) when 5 then x.rd+3 when 6 then x.rd+2 else x.rd+1 end)
+                 else (case extract(isodow from x.rd) when 6 then x.rd+2 when 7 then x.rd+1 else x.rd end) end e
+          from x join sh_tickers2 t on t.ticker = x.kod and not t.isdelisted)
+    select permaticker, e, 'eodhd' from p where e >= current_date on conflict do nothing;
+    get diagnostics n = row_count;
+    update ds_istek set durum='bitti', satir=n where id=q.id;
+  else
+    update ds_istek set durum='hata', hata=coalesce(q.status_code::text,'')||' '||left(coalesce(q.error_msg,q.content,''),150) where id=q.id;
+  end if;
+  return n;
+end $_$;
+
+
+--
+-- Name: ds_takvim_fire(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.ds_takvim_fire() RETURNS bigint
+    LANGUAGE plpgsql
+    AS $$
+declare k text; r bigint;
+begin
+  select value into k from runner_settings where key='eodhd_api_key';
+  r := net.http_get('https://eodhd.com/api/calendar/earnings?fmt=json&from='||current_date||'&to='||(current_date+45)||'&api_token='||k, timeout_milliseconds=>120000);
+  insert into ds_istek (tur, req) values ('eodhd_takvim', r);
+  return r;
+end $$;
+
+
+--
+-- Name: ds_yeniden_hazirla(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.ds_yeniden_hazirla() RETURNS integer
+    LANGUAGE plpgsql
+    AS $_$
+-- tradelab #58: tam yeniden tarama için kuyruğu ve bugünkü çalışma kaydını sıfırlar
+declare n int;
+begin
+  perform public.yonetim_sil('ds_calisma', $$gun=current_date$$);
+  update ds_kuyruk set bitti=null where bitti is not null;
+  get diagnostics n = row_count; return n;
+end $_$;
+
+
+--
 -- Name: enqueue_missing_daily(text); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -2630,6 +2951,19 @@ end $$;
 
 
 --
+-- Name: eu_hacim_yeniden(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.eu_hacim_yeniden() RETURNS void
+    LANGUAGE plpgsql
+    AS $$
+begin
+  perform eu_qa_hacim_kur();
+  perform eu_buyukluk_kur();
+end $$;
+
+
+--
 -- Name: eu_pay_carpan(bigint, date); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -2810,6 +3144,25 @@ end $$;
 
 
 --
+-- Name: eu_qa_hacim_kur(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.eu_qa_hacim_kur() RETURNS void
+    LANGUAGE plpgsql
+    AS $$
+begin
+  insert into eu_qa_hacim_sym (symbol_id, exchange, yil, para, nom_yerel, gun)
+  select s.id, s.exchange, extract(year from b.date)::int, s.currency,
+         sum(b.close*b.volume*coalesce(b.vol_factor,1)*coalesce(b.split_factor,1) / case when s.currency='GBX' then 100 else 1 end), count(*)
+  from symbols s join daily_bars b on b.symbol_id=s.id
+  where s.exchange in ('LSE','XETRA','PA','AS','MI','MC','SW','ST') and coalesce((s.extra->>'evren')::boolean,false)
+    and b.date >= '2000-01-01' and b.date < '2026-01-01'
+  group by 1,2,3,4
+  on conflict (symbol_id,yil) do update set para=excluded.para, nom_yerel=excluded.nom_yerel, gun=excluded.gun;
+end $$;
+
+
+--
 -- Name: eu_qa_ham_tara(); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -2824,6 +3177,24 @@ begin
         from public.daily_bars b join public.symbols s on s.id=b.symbol_id where s.market in ('UK hisse','Avrupa hisse')) x
   where pc > 0 and (close/pc > 1.5 or close/pc < 1/1.5);
   get diagnostics n = row_count; return n;
+end $$;
+
+
+--
+-- Name: eu_qa_nom_sicrama_kur(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.eu_qa_nom_sicrama_kur() RETURNS void
+    LANGUAGE plpgsql
+    AS $$
+begin
+insert into eu_qa_nom_sicrama
+select c.symbol_id, c.date, c.kind, c.factor,
+ (select percentile_cont(0.5) within group (order by x) from (select close*volume*coalesce(split_factor,1)*coalesce(vol_factor,1) x from daily_bars where symbol_id=c.symbol_id and date<c.date and volume>0 order by date desc limit 20) b),
+ (select percentile_cont(0.5) within group (order by x) from (select close*volume*coalesce(split_factor,1)*coalesce(vol_factor,1) x from daily_bars where symbol_id=c.symbol_id and date>=c.date and volume>0 order by date limit 20) b)
+from corp_splits c join symbols s on s.id=c.symbol_id
+where s.exchange in ('LSE','XETRA','PA','AS','MI','MC','SW','ST')
+on conflict (symbol_id,date) do update set kind=excluded.kind, factor=excluded.factor, nom_once=excluded.nom_once, nom_sonra=excluded.nom_sonra;
 end $$;
 
 
@@ -2947,6 +3318,18 @@ begin
   end loop;
   return jsonb_build_object('hisse', n, 'onarim', t);
 end $$;
+
+
+--
+-- Name: eu_split_duzelt_calis(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.eu_split_duzelt_calis() RETURNS integer
+    LANGUAGE plpgsql
+    AS $$
+declare r record; n int:=0; begin
+ for r in select distinct symbol_id from eu_yer_tutucu_sil loop perform adj_compute(r.symbol_id); n:=n+1; end loop;
+ return n; end $$;
 
 
 --
@@ -11085,12 +11468,14 @@ CREATE FUNCTION public.splits_verify(p_symbol bigint) RETURNS void
     SET search_path TO 'public'
     AS $$
   update corp_splits s set
-    in_price = coalesce((
+    -- 2026-12-18: in_price_sabit doluysa o kullanılır
+    in_price = coalesce(s.in_price_sabit, (
       select abs(ln(p.close / c.close) - ln(s.factor)) <= abs(ln(p.close / c.close))
       from (select close from daily_bars where symbol_id=s.symbol_id and date < s.date and close > 0 order by date desc limit 1) p,
            (select close from daily_bars where symbol_id=s.symbol_id and date >= s.date and close > 0 order by date limit 1) c), false),
     -- hacim: split sonrası/öncesi 60 günlük medyan oranı split oranına 1'den daha yakınsa EODHD hacmi bu split için ham
-    vol_raw = coalesce((
+    -- 2026-12-18: vol_raw_sabit doluysa o kullanılır
+    vol_raw = coalesce(s.vol_raw_sabit, (
       select abs(ln(a.m / b.m) - ln(s.factor)) < abs(ln(a.m / b.m))
       from (select percentile_cont(0.5) within group (order by volume) m from (select volume from daily_bars where symbol_id=s.symbol_id and date < s.date and volume > 0 order by date desc limit 60) x) b,
            (select percentile_cont(0.5) within group (order by volume) m from (select volume from daily_bars where symbol_id=s.symbol_id and date >= s.date and volume > 0 order by date limit 60) x) a
@@ -14298,6 +14683,73 @@ ALTER SEQUENCE public.bilanco_takvim_istek_id_seq OWNED BY public.bilanco_takvim
 
 
 --
+-- Name: bist_bilanco_ham; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.bist_bilanco_ham (
+    symbol_id bigint,
+    donem date,
+    rapor date,
+    zaman text,
+    eps text
+);
+
+
+--
+-- Name: bist_fund; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.bist_fund (
+    symbol_id bigint NOT NULL,
+    ticker text,
+    durum text DEFAULT 'bekliyor'::text,
+    req_id bigint,
+    fired_at timestamp with time zone,
+    hata text,
+    fund jsonb,
+    alindi timestamp with time zone
+);
+
+
+--
+-- Name: bist_qa_dolgu; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.bist_qa_dolgu (
+    code text,
+    symbol_id bigint,
+    bas date,
+    "bit" date,
+    gun bigint
+);
+
+
+--
+-- Name: bist_qa_yahoo; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.bist_qa_yahoo (
+    ysym text NOT NULL,
+    req_id bigint,
+    veri jsonb
+);
+
+
+--
+-- Name: bist_skylp_tv; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.bist_skylp_tv (
+    date date NOT NULL,
+    o numeric,
+    h numeric,
+    l numeric,
+    c numeric,
+    v bigint
+);
+
+
+--
 -- Name: call_transcript; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -14445,8 +14897,24 @@ CREATE TABLE public.corp_splits (
     factor double precision,
     kind text,
     in_price boolean,
-    vol_raw boolean
+    vol_raw boolean,
+    vol_raw_sabit boolean,
+    in_price_sabit boolean
 );
+
+
+--
+-- Name: COLUMN corp_splits.vol_raw_sabit; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.corp_splits.vol_raw_sabit IS 'Elle/sağlamayla sabitlenen vol_raw (null = splits_verify hesaplar). 2026-12-18 nominal hacim sürekliliği testi (veri_log).';
+
+
+--
+-- Name: COLUMN corp_splits.in_price_sabit; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.corp_splits.in_price_sabit IS 'Elle/ikinci kaynakla sabitlenen in_price (null = splits_verify hesaplar). 2026-12-18 TradingView sağlaması (veri_log).';
 
 
 --
@@ -14490,6 +14958,360 @@ CREATE SEQUENCE public.dq_flags_id_seq
     NO MINVALUE
     NO MAXVALUE
     CACHE 1;
+
+
+--
+-- Name: ds_8k_ek; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.ds_8k_ek (
+    acc text NOT NULL,
+    cik bigint,
+    permaticker bigint,
+    form text,
+    dosya_gunu date,
+    kabul timestamp with time zone,
+    maddeler text
+);
+
+
+--
+-- Name: TABLE ds_8k_ek; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.ds_8k_ek IS 'tradelab #58: SEC submissions''dan 8-K madde 2.02 kayıtları (2024-06 sonrası), ds evreni (us_univ 2024+) için; kazanc_8k''yi tamamlar.';
+
+
+--
+-- Name: ds_bilanco; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.ds_bilanco (
+    permaticker bigint NOT NULL,
+    e date NOT NULL,
+    kaynak text NOT NULL
+);
+
+
+--
+-- Name: TABLE ds_bilanco; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.ds_bilanco IS 'tradelab #58: bilanço tepki günü. 8k = SEC 8-K madde 2.02 (16:00 ET sonrası → ertesi işlem günü); eodhd = yaklaşan takvim.';
+
+
+--
+-- Name: ds_calisma; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.ds_calisma (
+    gun date NOT NULL,
+    basla timestamp with time zone,
+    tarama_bitti timestamp with time zone,
+    sonuc jsonb
+);
+
+
+--
+-- Name: ds_grup; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.ds_grup (
+    tier text NOT NULL,
+    d date NOT NULL,
+    r double precision,
+    n integer
+);
+
+
+--
+-- Name: TABLE ds_grup; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.ds_grup IS 'tradelab #58: tier eşit ağırlıklı günlük getiri (us_univ, rank_date sonrası geçerli yıl).';
+
+
+--
+-- Name: ds_ham; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.ds_ham (
+    permaticker bigint NOT NULL,
+    d date NOT NULL,
+    o double precision,
+    h double precision,
+    l double precision,
+    c double precision,
+    pc double precision,
+    atr double precision,
+    rvol double precision,
+    seviye double precision,
+    n_dip integer,
+    dipler date[],
+    ma200 double precision,
+    ma200p double precision,
+    cr20 double precision,
+    x10 date,
+    tekrar boolean,
+    c11 double precision,
+    ndown integer,
+    hi252 double precision,
+    lo252 double precision,
+    hesap timestamp with time zone DEFAULT now()
+);
+
+
+--
+-- Name: TABLE ds_ham; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.ds_ham IS 'Destek Shakeout ara tablo (tradelab #58): destek + sinyal şart 1-3 geçen günler (2026+), ds_gece doldurur.';
+
+
+--
+-- Name: us_univ; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.us_univ (
+    year integer NOT NULL,
+    rank_date date,
+    permaticker bigint NOT NULL,
+    ticker text,
+    cik bigint,
+    close double precision,
+    mcap double precision,
+    adv double precision,
+    tier text,
+    rk integer,
+    cikis date
+);
+
+
+--
+-- Name: ds_hesap; Type: VIEW; Schema: public; Owner: -
+--
+
+CREATE VIEW public.ds_hesap AS
+ WITH yil AS (
+         SELECT z.year,
+            z.rank_date,
+            lead(z.rank_date) OVER (ORDER BY z.year) AS "bit"
+           FROM ( SELECT DISTINCT us_univ.year,
+                    us_univ.rank_date
+                   FROM public.us_univ) z
+        ), h AS (
+         SELECT h.permaticker,
+            h.d,
+            h.o,
+            h.h,
+            h.l,
+            h.c,
+            h.pc,
+            h.atr,
+            h.rvol,
+            h.seviye,
+            h.n_dip,
+            h.dipler,
+            h.ma200,
+            h.ma200p,
+            h.cr20,
+            h.x10,
+            h.tekrar,
+            h.c11,
+            h.ndown,
+            h.hi252,
+            h.lo252,
+            h.hesap,
+            u.tier AS grp
+           FROM ((public.ds_ham h
+             JOIN public.us_univ u ON (((u.permaticker = h.permaticker) AND (u.tier = ANY (ARRAY['mid'::text, 'small'::text, 'micro'::text])))))
+             JOIN yil y ON (((y.year = u.year) AND (h.d > y.rank_date) AND (h.d <= COALESCE(y."bit", '9999-12-31'::date)) AND ((u.cikis IS NULL) OR (h.d < u.cikis)))))
+        ), f AS (
+         SELECT h.permaticker,
+            h.d,
+            h.o,
+            h.h,
+            h.l,
+            h.c,
+            h.pc,
+            h.atr,
+            h.rvol,
+            h.seviye,
+            h.n_dip,
+            h.dipler,
+            h.ma200,
+            h.ma200p,
+            h.cr20,
+            h.x10,
+            h.tekrar,
+            h.c11,
+            h.ndown,
+            h.hi252,
+            h.lo252,
+            h.hesap,
+            h.grp,
+            (EXISTS ( SELECT 1
+                   FROM public.ds_bilanco b
+                  WHERE ((b.permaticker = h.permaticker) AND ((b.e >= (h.d - 3)) AND (b.e <= COALESCE(h.x10, (h.d + 14))))))) AS bil,
+            (EXISTS ( SELECT 1
+                   FROM public.ds_bilanco b
+                  WHERE ((b.permaticker = h.permaticker) AND ((b.e >= (h.d - 200)) AND (b.e <= (h.d + 200)))))) AS bil_veri,
+            ((COALESCE(h.x10, (h.d + 14)) >= CURRENT_DATE) AND (NOT (EXISTS ( SELECT 1
+                   FROM public.ds_bilanco b
+                  WHERE ((b.permaticker = h.permaticker) AND (b.kaynak = 'eodhd'::text) AND (b.e >= CURRENT_DATE)))))) AS belirsiz,
+            COALESCE((( SELECT g.r
+                   FROM public.ds_grup g
+                  WHERE ((g.tier = h.grp) AND (g.d = h.d))) < ('-0.015'::numeric)::double precision), false) AS endeks,
+            ((((h.c11 - h.pc) / h.atr) >= (1)::double precision) AND (h.ndown >= 8)) AS gradual,
+            (( SELECT max(q.g) AS max
+                   FROM ( SELECT (lead(x.x, 1, h.d) OVER (ORDER BY x.x) - x.x) AS g
+                           FROM unnest(h.dipler) x(x)) q) < 60) AS pespese,
+            ((h.atr / h.pc) >= (0.03)::double precision) AS atr3,
+            (h.rvol >= (5)::double precision) AS hacim5,
+            ((h.c > h.seviye) OR (((h.c - h.l) / NULLIF((h.h - h.l), (0)::double precision)) >= ((2.0 / (3)::numeric))::double precision)) AS toparlama,
+            (((h.pc - h.lo252) / NULLIF((h.hi252 - h.lo252), (0)::double precision)) >= (0.6)::double precision) AS ust52,
+            ((NOT h.tekrar) AND (COALESCE(h.cr20, (0)::double precision) >= (0.02)::double precision) AND (h.ma200 > h.ma200p) AND (h.c < h.pc) AND ((h.atr / h.pc) <= (0.06)::double precision) AND (((h.o - h.pc) / h.atr) >= ('-1'::integer)::double precision) AND (((h.pc - h.l) / h.atr) <= (4)::double precision) AND (((h.l / h.pc) - (1)::double precision) >= ('-0.15'::numeric)::double precision)) AS kural
+           FROM h
+        )
+ SELECT permaticker,
+    d,
+    o,
+    h,
+    l,
+    c,
+    pc,
+    atr,
+    rvol,
+    seviye,
+    n_dip,
+    dipler,
+    ma200,
+    ma200p,
+    cr20,
+    x10,
+    tekrar,
+    c11,
+    ndown,
+    hi252,
+    lo252,
+    hesap,
+    grp,
+    bil,
+    bil_veri,
+    belirsiz,
+    endeks,
+    gradual,
+    pespese,
+    atr3,
+    hacim5,
+    toparlama,
+    ust52,
+    kural,
+    (endeks OR gradual) AS elendi,
+        CASE
+            WHEN (endeks OR gradual) THEN NULL::integer
+            ELSE (((((pespese)::integer + (atr3)::integer) + (hacim5)::integer) + (COALESCE(toparlama, false))::integer) + (COALESCE(ust52, false))::integer)
+        END AS puan
+   FROM f;
+
+
+--
+-- Name: ds_istek; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.ds_istek (
+    id integer NOT NULL,
+    tur text,
+    req bigint,
+    at timestamp with time zone DEFAULT now(),
+    durum text DEFAULT 'gonderildi'::text,
+    satir integer,
+    hata text
+);
+
+
+--
+-- Name: ds_istek_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.ds_istek_id_seq
+    AS integer
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: ds_istek_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.ds_istek_id_seq OWNED BY public.ds_istek.id;
+
+
+--
+-- Name: ds_kuyruk; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.ds_kuyruk (
+    permaticker bigint NOT NULL,
+    tur text,
+    bitti date
+);
+
+
+--
+-- Name: ds_sec_istek; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.ds_sec_istek (
+    cik bigint NOT NULL,
+    permaticker bigint,
+    req bigint,
+    at timestamp with time zone,
+    durum text DEFAULT 'bekliyor'::text,
+    hata text
+);
+
+
+--
+-- Name: ds_sinyal; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.ds_sinyal (
+    permaticker bigint NOT NULL,
+    gun date NOT NULL,
+    ticker text,
+    sirket text,
+    sektor text,
+    grup text,
+    seviye double precision,
+    giris double precision,
+    puan integer,
+    elendi boolean,
+    pespese boolean,
+    atr3 boolean,
+    hacim5 boolean,
+    toparlama boolean,
+    ust52 boolean,
+    endeks boolean,
+    gradual boolean,
+    bilanco_belirsiz boolean,
+    bilanco_10gun boolean DEFAULT false,
+    geri_alma_gun integer,
+    getiri double precision,
+    son_fiyat_gunu date,
+    eklendi timestamp with time zone DEFAULT now(),
+    guncellendi timestamp with time zone DEFAULT now()
+);
+
+
+--
+-- Name: TABLE ds_sinyal; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.ds_sinyal IS 'Destek Shakeout sinyalleri, ABD mid/small/micro, 2025-01-01+ (tradelab #58, ATHunter #27). Gece ds_gece_p ile güncellenir; satır silinmez.';
 
 
 --
@@ -14730,6 +15552,46 @@ COMMENT ON TABLE public.eu_qa_gun IS 'tradelab#56 QA: borsa × gün bar sayısı
 
 
 --
+-- Name: eu_qa_hacim; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.eu_qa_hacim (
+    exchange text NOT NULL,
+    yil integer NOT NULL,
+    para text,
+    nom_yerel numeric,
+    nom_usd numeric,
+    hisse integer
+);
+
+
+--
+-- Name: eu_qa_hacim_resmi; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.eu_qa_hacim_resmi (
+    ulke text NOT NULL,
+    yil integer NOT NULL,
+    deger_usd numeric,
+    kaynak text
+);
+
+
+--
+-- Name: eu_qa_hacim_sym; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.eu_qa_hacim_sym (
+    symbol_id bigint NOT NULL,
+    exchange text,
+    yil integer NOT NULL,
+    para text,
+    nom_yerel numeric,
+    gun integer
+);
+
+
+--
 -- Name: eu_qa_likit; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -14740,6 +15602,20 @@ CREATE TABLE public.eu_qa_likit (
     nom_usd double precision,
     geri boolean,
     spl boolean
+);
+
+
+--
+-- Name: eu_qa_nom_sicrama; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.eu_qa_nom_sicrama (
+    symbol_id bigint NOT NULL,
+    date date NOT NULL,
+    kind text,
+    factor numeric,
+    nom_once numeric,
+    nom_sonra numeric
 );
 
 
@@ -14786,6 +15662,51 @@ COMMENT ON TABLE public.eu_qa_sinif IS 'tradelab#56: aynı borsa + aynı ilk ad 
 
 
 --
+-- Name: eu_qa_spin_test; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.eu_qa_spin_test (
+    symbol_id bigint,
+    date date,
+    factor double precision,
+    vol_raw boolean,
+    nom_once double precision,
+    nom_sonra double precision
+);
+
+
+--
+-- Name: eu_qa_split_karsi; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.eu_qa_split_karsi (
+    symbol_id bigint,
+    y_tarih date,
+    y_oran numeric,
+    b_tarih date,
+    b_oran double precision,
+    kind text,
+    in_price boolean
+);
+
+
+--
+-- Name: eu_qa_split_yahoo; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.eu_qa_split_yahoo (
+    symbol_id bigint NOT NULL,
+    code text,
+    exchange text,
+    ysym text,
+    grup text,
+    req_id bigint,
+    splits jsonb,
+    durum text
+);
+
+
+--
 -- Name: eu_qa_tick; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -14820,6 +15741,58 @@ CREATE TABLE public.eu_qa_yil (
     yil integer NOT NULL,
     hisse integer,
     satir bigint
+);
+
+
+--
+-- Name: eu_split_duzelt; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.eu_split_duzelt (
+    symbol_id bigint,
+    date date,
+    factor numeric,
+    vol_raw boolean,
+    in_price boolean,
+    code text,
+    exchange text
+);
+
+
+--
+-- Name: eu_split_duzelt_once; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.eu_split_duzelt_once (
+    symbol_id bigint,
+    date date,
+    adj_factor double precision,
+    split_factor double precision,
+    vol_factor double precision
+);
+
+
+--
+-- Name: eu_volraw_duzelt; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.eu_volraw_duzelt (
+    symbol_id bigint,
+    date date,
+    eski boolean,
+    yeni boolean
+);
+
+
+--
+-- Name: eu_yer_tutucu_sil; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.eu_yer_tutucu_sil (
+    symbol_id bigint,
+    date date,
+    close double precision,
+    volume bigint
 );
 
 
@@ -16665,25 +17638,6 @@ CREATE TABLE public.universe_ms2 (
 
 
 --
--- Name: us_univ; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.us_univ (
-    year integer NOT NULL,
-    rank_date date,
-    permaticker bigint NOT NULL,
-    ticker text,
-    cik bigint,
-    close double precision,
-    mcap double precision,
-    adv double precision,
-    tier text,
-    rk integer,
-    cikis date
-);
-
-
---
 -- Name: us_universe; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -16795,6 +17749,13 @@ ALTER TABLE ONLY public.bilanco_takvim_istek ALTER COLUMN id SET DEFAULT nextval
 
 
 --
+-- Name: ds_istek id; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.ds_istek ALTER COLUMN id SET DEFAULT nextval('public.ds_istek_id_seq'::regclass);
+
+
+--
 -- Name: haber_er_sorgu id; Type: DEFAULT; Schema: public; Owner: -
 --
 
@@ -16838,6 +17799,30 @@ ALTER TABLE ONLY public.bilanco_takvim_istek
 
 ALTER TABLE ONLY public.bilanco_takvim
     ADD CONSTRAINT bilanco_takvim_pkey PRIMARY KEY (kod, donem);
+
+
+--
+-- Name: bist_fund bist_fund_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bist_fund
+    ADD CONSTRAINT bist_fund_pkey PRIMARY KEY (symbol_id);
+
+
+--
+-- Name: bist_qa_yahoo bist_qa_yahoo_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bist_qa_yahoo
+    ADD CONSTRAINT bist_qa_yahoo_pkey PRIMARY KEY (ysym);
+
+
+--
+-- Name: bist_skylp_tv bist_skylp_tv_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bist_skylp_tv
+    ADD CONSTRAINT bist_skylp_tv_pkey PRIMARY KEY (date);
 
 
 --
@@ -16902,6 +17887,78 @@ ALTER TABLE ONLY public.corp_splits
 
 ALTER TABLE ONLY public.daily_bars
     ADD CONSTRAINT daily_bars_pkey PRIMARY KEY (symbol_id, date);
+
+
+--
+-- Name: ds_8k_ek ds_8k_ek_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.ds_8k_ek
+    ADD CONSTRAINT ds_8k_ek_pkey PRIMARY KEY (acc);
+
+
+--
+-- Name: ds_bilanco ds_bilanco_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.ds_bilanco
+    ADD CONSTRAINT ds_bilanco_pkey PRIMARY KEY (permaticker, e, kaynak);
+
+
+--
+-- Name: ds_calisma ds_calisma_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.ds_calisma
+    ADD CONSTRAINT ds_calisma_pkey PRIMARY KEY (gun);
+
+
+--
+-- Name: ds_grup ds_grup_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.ds_grup
+    ADD CONSTRAINT ds_grup_pkey PRIMARY KEY (tier, d);
+
+
+--
+-- Name: ds_ham ds_ham_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.ds_ham
+    ADD CONSTRAINT ds_ham_pkey PRIMARY KEY (permaticker, d);
+
+
+--
+-- Name: ds_istek ds_istek_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.ds_istek
+    ADD CONSTRAINT ds_istek_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: ds_kuyruk ds_kuyruk_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.ds_kuyruk
+    ADD CONSTRAINT ds_kuyruk_pkey PRIMARY KEY (permaticker);
+
+
+--
+-- Name: ds_sec_istek ds_sec_istek_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.ds_sec_istek
+    ADD CONSTRAINT ds_sec_istek_pkey PRIMARY KEY (cik);
+
+
+--
+-- Name: ds_sinyal ds_sinyal_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.ds_sinyal
+    ADD CONSTRAINT ds_sinyal_pkey PRIMARY KEY (permaticker, gun);
 
 
 --
@@ -16977,6 +18034,30 @@ ALTER TABLE ONLY public.eu_qa_gun
 
 
 --
+-- Name: eu_qa_hacim eu_qa_hacim_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.eu_qa_hacim
+    ADD CONSTRAINT eu_qa_hacim_pkey PRIMARY KEY (exchange, yil);
+
+
+--
+-- Name: eu_qa_hacim_resmi eu_qa_hacim_resmi_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.eu_qa_hacim_resmi
+    ADD CONSTRAINT eu_qa_hacim_resmi_pkey PRIMARY KEY (ulke, yil);
+
+
+--
+-- Name: eu_qa_hacim_sym eu_qa_hacim_sym_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.eu_qa_hacim_sym
+    ADD CONSTRAINT eu_qa_hacim_sym_pkey PRIMARY KEY (symbol_id, yil);
+
+
+--
 -- Name: eu_qa_likit eu_qa_likit_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -16985,11 +18066,27 @@ ALTER TABLE ONLY public.eu_qa_likit
 
 
 --
+-- Name: eu_qa_nom_sicrama eu_qa_nom_sicrama_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.eu_qa_nom_sicrama
+    ADD CONSTRAINT eu_qa_nom_sicrama_pkey PRIMARY KEY (symbol_id, date);
+
+
+--
 -- Name: eu_qa_sinif eu_qa_sinif_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
 ALTER TABLE ONLY public.eu_qa_sinif
     ADD CONSTRAINT eu_qa_sinif_pkey PRIMARY KEY (a, b);
+
+
+--
+-- Name: eu_qa_split_yahoo eu_qa_split_yahoo_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.eu_qa_split_yahoo
+    ADD CONSTRAINT eu_qa_split_yahoo_pkey PRIMARY KEY (symbol_id);
 
 
 --
@@ -17963,6 +19060,36 @@ ALTER TABLE public.bilanco_takvim_av_istek ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.bilanco_takvim_istek ENABLE ROW LEVEL SECURITY;
 
 --
+-- Name: bist_bilanco_ham; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.bist_bilanco_ham ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: bist_fund; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.bist_fund ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: bist_qa_dolgu; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.bist_qa_dolgu ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: bist_qa_yahoo; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.bist_qa_yahoo ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: bist_skylp_tv; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.bist_skylp_tv ENABLE ROW LEVEL SECURITY;
+
+--
 -- Name: call_transcript; Type: ROW SECURITY; Schema: public; Owner: -
 --
 
@@ -18009,6 +19136,60 @@ ALTER TABLE public.corp_splits ENABLE ROW LEVEL SECURITY;
 --
 
 ALTER TABLE public.daily_bars ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: ds_8k_ek; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.ds_8k_ek ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: ds_bilanco; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.ds_bilanco ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: ds_calisma; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.ds_calisma ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: ds_grup; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.ds_grup ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: ds_ham; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.ds_ham ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: ds_istek; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.ds_istek ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: ds_kuyruk; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.ds_kuyruk ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: ds_sec_istek; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.ds_sec_istek ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: ds_sinyal; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.ds_sinyal ENABLE ROW LEVEL SECURITY;
 
 --
 -- Name: eodhd_ipo; Type: ROW SECURITY; Schema: public; Owner: -
@@ -18077,10 +19258,34 @@ ALTER TABLE public.eu_qa_getiri ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.eu_qa_gun ENABLE ROW LEVEL SECURITY;
 
 --
+-- Name: eu_qa_hacim; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.eu_qa_hacim ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: eu_qa_hacim_resmi; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.eu_qa_hacim_resmi ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: eu_qa_hacim_sym; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.eu_qa_hacim_sym ENABLE ROW LEVEL SECURITY;
+
+--
 -- Name: eu_qa_likit; Type: ROW SECURITY; Schema: public; Owner: -
 --
 
 ALTER TABLE public.eu_qa_likit ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: eu_qa_nom_sicrama; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.eu_qa_nom_sicrama ENABLE ROW LEVEL SECURITY;
 
 --
 -- Name: eu_qa_sicrama; Type: ROW SECURITY; Schema: public; Owner: -
@@ -18093,6 +19298,24 @@ ALTER TABLE public.eu_qa_sicrama ENABLE ROW LEVEL SECURITY;
 --
 
 ALTER TABLE public.eu_qa_sinif ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: eu_qa_spin_test; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.eu_qa_spin_test ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: eu_qa_split_karsi; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.eu_qa_split_karsi ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: eu_qa_split_yahoo; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.eu_qa_split_yahoo ENABLE ROW LEVEL SECURITY;
 
 --
 -- Name: eu_qa_tick; Type: ROW SECURITY; Schema: public; Owner: -
@@ -18111,6 +19334,30 @@ ALTER TABLE public.eu_qa_yahoo ENABLE ROW LEVEL SECURITY;
 --
 
 ALTER TABLE public.eu_qa_yil ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: eu_split_duzelt; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.eu_split_duzelt ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: eu_split_duzelt_once; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.eu_split_duzelt_once ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: eu_volraw_duzelt; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.eu_volraw_duzelt ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: eu_yer_tutucu_sil; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.eu_yer_tutucu_sil ENABLE ROW LEVEL SECURITY;
 
 --
 -- Name: evds_istek; Type: ROW SECURITY; Schema: public; Owner: -
@@ -18238,6 +19485,13 @@ CREATE POLICY kapi_oku ON public.corp_splits FOR SELECT TO tradelab_reader USING
 --
 
 CREATE POLICY kapi_oku ON public.daily_bars FOR SELECT TO tradelab_reader USING (true);
+
+
+--
+-- Name: ds_sinyal kapi_oku; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY kapi_oku ON public.ds_sinyal FOR SELECT TO tradelab_reader USING (true);
 
 
 --
@@ -18679,6 +19933,13 @@ CREATE POLICY kapi_oku_ath ON public.corp_splits FOR SELECT TO athunter_reader U
 --
 
 CREATE POLICY kapi_oku_ath ON public.daily_bars FOR SELECT TO athunter_reader USING (true);
+
+
+--
+-- Name: ds_sinyal kapi_oku_ath; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY kapi_oku_ath ON public.ds_sinyal FOR SELECT TO athunter_reader USING (true);
 
 
 --
