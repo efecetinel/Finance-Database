@@ -903,6 +903,95 @@ end $$;
 
 
 --
+-- Name: bist_mali_collect(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.bist_mali_collect() RETURNS jsonb
+    LANGUAGE plpgsql
+    AS $$
+declare r record;
+begin
+  for r in select b.symbol_id, h.status_code, h.content, h.error_msg, h.timed_out from bist_mali_ham b
+           join net._http_response h on h.id=b.req_id and h.created >= b.fired_at - interval '2 minutes' where b.durum='gonderildi' loop
+    begin
+      if r.status_code=200 and r.content ~ '^\s*[\{\[]' then
+        update bist_mali_ham set ham=r.content::jsonb, durum='bitti', alindi=now() where symbol_id=r.symbol_id;
+      else
+        update bist_mali_ham set durum = case when r.status_code in (429,500,502,503,504) or r.timed_out then 'tekrar' else 'hata' end,
+          hata = coalesce(r.status_code::text,'')||' '||left(coalesce(r.error_msg, r.content,''),120) where symbol_id=r.symbol_id;
+      end if;
+    exception when others then update bist_mali_ham set durum='hata', hata=left(sqlerrm,150) where symbol_id=r.symbol_id;
+    end;
+  end loop;
+  update bist_mali_ham set durum='tekrar' where durum='gonderildi' and fired_at < now()-interval '30 minutes';
+  return (select jsonb_object_agg(durum, c) from (select durum, count(*) c from bist_mali_ham group by 1) z);
+end $$;
+
+
+--
+-- Name: bist_mali_duz(bigint); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.bist_mali_duz(p_symbol bigint) RETURNS integer
+    LANGUAGE plpgsql
+    AS $_$
+declare n int;
+begin
+  insert into bist_mali (symbol_id, donem, tur, tablo, kalem, eodhd_alan, deger, para_birimi, filing_date, filing_kaynak, donem_2023_sonrasi)
+  select m.symbol_id, p.key::date, t.tur, k.tablo, k.kalem, k.eodhd_alan, (p.value->>k.eodhd_alan)::numeric, p.value->>'currency_symbol',
+         coalesce(nullif(p.value->>'filing_date','')::date, b.rapor),
+         case when nullif(p.value->>'filing_date','') is not null then 'eodhd_filing' when b.rapor is not null then 'bist_bilanco_ham' end,
+         p.key::date >= '2023-01-01'
+  from bist_mali_ham m
+  cross join bist_mali_kalem k
+  cross join (values ('ceyrek','quarterly'),('yil','yearly')) t(tur, jk)
+  cross join lateral jsonb_each(m.ham->(case k.tablo when 'bilanco' then 'Financials::Balance_Sheet' when 'gelir' then 'Financials::Income_Statement' else 'Financials::Cash_Flow' end)->t.jk) p
+  left join bist_bilanco_ham b on b.symbol_id=m.symbol_id and b.donem=p.key::date and b.rapor > b.donem
+  where m.symbol_id=p_symbol and m.durum='bitti' and p.key ~ '^\d{4}-\d{2}-\d{2}$'
+    and nullif(p.value->>k.eodhd_alan,'') is not null and (p.value->>k.eodhd_alan) ~ '^-?[0-9.eE+-]+$'
+  on conflict (symbol_id, donem, tur, kalem) do update set deger=excluded.deger, para_birimi=excluded.para_birimi, filing_date=excluded.filing_date, filing_kaynak=excluded.filing_kaynak;
+  get diagnostics n = row_count; return n;
+end $_$;
+
+
+--
+-- Name: bist_mali_duz_hepsi(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.bist_mali_duz_hepsi() RETURNS integer
+    LANGUAGE plpgsql
+    AS $$
+declare r record; n int := 0;
+begin
+  for r in select symbol_id from bist_mali_ham where durum='bitti' loop n := n + bist_mali_duz(r.symbol_id); end loop;
+  update bist_mali x set para_karisik = k.karisik from (
+    select symbol_id, count(distinct para_birimi) filter (where para_birimi is distinct from 'TRL') > 1 karisik from bist_mali group by 1) k
+  where k.symbol_id=x.symbol_id;
+  return n;
+end $$;
+
+
+--
+-- Name: bist_mali_fire(integer, text[]); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.bist_mali_fire(p_n integer DEFAULT 100, p_tickers text[] DEFAULT NULL::text[]) RETURNS integer
+    LANGUAGE plpgsql
+    AS $$
+declare k text; r record; n int := 0;
+begin
+  select value into k from runner_settings where key='eodhd_api_key';
+  for r in select symbol_id, ticker from bist_mali_ham where durum in ('bekliyor','tekrar') and (p_tickers is null or ticker = any(p_tickers)) order by symbol_id limit p_n loop
+    update bist_mali_ham set req_id = net.http_get('https://eodhd.com/api/fundamentals/'||r.ticker
+      ||'?filter=Financials::Balance_Sheet,Financials::Income_Statement,Financials::Cash_Flow&fmt=json&api_token='||k, timeout_milliseconds=>90000),
+      fired_at=now(), durum='gonderildi', hata=null where symbol_id=r.symbol_id;
+    n := n + 1;
+  end loop;
+  return n;
+end $$;
+
+
+--
 -- Name: bt_av_bam(text); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -14712,6 +14801,68 @@ CREATE TABLE public.bist_fund (
 
 
 --
+-- Name: bist_mali; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.bist_mali (
+    symbol_id bigint NOT NULL,
+    donem date NOT NULL,
+    tur text NOT NULL,
+    tablo text,
+    kalem text NOT NULL,
+    eodhd_alan text,
+    deger numeric,
+    para_birimi text,
+    filing_date date,
+    filing_kaynak text,
+    para_karisik boolean,
+    donem_2023_sonrasi boolean
+);
+
+
+--
+-- Name: TABLE bist_mali; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.bist_mali IS 'BIST mali tablolar, EODHD fundamentals (olduğu gibi; oran yok). tur ceyrek/yil; filing_date yalnız bist_bilanco_ham.rapor (EODHD takvim) varsa; para_karisik: hissede birden fazla para birimi (TRL hariç); donem_2023_sonrasi: enflasyon muhasebesi dönemi işareti. tradelab #57.';
+
+
+--
+-- Name: bist_mali_ham; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.bist_mali_ham (
+    symbol_id bigint NOT NULL,
+    ticker text,
+    durum text DEFAULT 'bekliyor'::text,
+    req_id bigint,
+    fired_at timestamp with time zone,
+    hata text,
+    ham jsonb,
+    alindi timestamp with time zone
+);
+
+
+--
+-- Name: TABLE bist_mali_ham; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.bist_mali_ham IS 'BIST EODHD fundamentals ham yanıt (Financials::Balance_Sheet, Income_Statement, Cash_Flow; quarterly+yearly), tradelab #57. Tek seferlik.';
+
+
+--
+-- Name: bist_mali_kalem; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.bist_mali_kalem (
+    kalem text NOT NULL,
+    tablo text,
+    eodhd_alan text,
+    sira integer
+);
+
+
+--
 -- Name: bist_qa_dolgu; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -17810,6 +17961,30 @@ ALTER TABLE ONLY public.bist_fund
 
 
 --
+-- Name: bist_mali_ham bist_mali_ham_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bist_mali_ham
+    ADD CONSTRAINT bist_mali_ham_pkey PRIMARY KEY (symbol_id);
+
+
+--
+-- Name: bist_mali_kalem bist_mali_kalem_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bist_mali_kalem
+    ADD CONSTRAINT bist_mali_kalem_pkey PRIMARY KEY (kalem);
+
+
+--
+-- Name: bist_mali bist_mali_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bist_mali
+    ADD CONSTRAINT bist_mali_pkey PRIMARY KEY (symbol_id, donem, tur, kalem);
+
+
+--
 -- Name: bist_qa_yahoo bist_qa_yahoo_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -19072,6 +19247,24 @@ ALTER TABLE public.bist_bilanco_ham ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.bist_fund ENABLE ROW LEVEL SECURITY;
 
 --
+-- Name: bist_mali; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.bist_mali ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: bist_mali_ham; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.bist_mali_ham ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: bist_mali_kalem; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.bist_mali_kalem ENABLE ROW LEVEL SECURITY;
+
+--
 -- Name: bist_qa_dolgu; Type: ROW SECURITY; Schema: public; Owner: -
 --
 
@@ -19443,6 +19636,27 @@ ALTER TABLE public.ipo_nasdaq ENABLE ROW LEVEL SECURITY;
 --
 
 CREATE POLICY kapi_oku ON public.bilanco_takvim FOR SELECT TO tradelab_reader USING (true);
+
+
+--
+-- Name: bist_mali kapi_oku; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY kapi_oku ON public.bist_mali FOR SELECT TO tradelab_reader USING (true);
+
+
+--
+-- Name: bist_mali_ham kapi_oku; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY kapi_oku ON public.bist_mali_ham FOR SELECT TO tradelab_reader USING (true);
+
+
+--
+-- Name: bist_mali_kalem kapi_oku; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY kapi_oku ON public.bist_mali_kalem FOR SELECT TO tradelab_reader USING (true);
 
 
 --
