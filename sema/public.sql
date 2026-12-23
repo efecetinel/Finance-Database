@@ -13608,6 +13608,17 @@ end $$;
 
 
 --
+-- Name: tr_bedelsiz_kap_al(text, jsonb); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.tr_bedelsiz_kap_al(p_token text, p_rows jsonb) RETURNS integer
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'public'
+    AS $$
+begin raise exception 'kapali: tek kullanimlik tasima fonksiyonu (2026-12-23)'; end $$;
+
+
+--
 -- Name: tr_cap_tick(integer); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -17462,6 +17473,92 @@ COMMENT ON TABLE public.tl_mevduat_endeks IS 'TL mevduat (3 aya kadar, EVDS TP.T
 
 
 --
+-- Name: tr_bedelsiz_duyuru; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.tr_bedelsiz_duyuru (
+    code text,
+    tarih date,
+    sid bigint,
+    oran numeric,
+    ik numeric,
+    tem numeric,
+    onceki date,
+    duyuru_ts timestamp without time zone,
+    duyuru_idx bigint,
+    duyuru_ozet text,
+    duyuru_konu text,
+    kenar boolean
+);
+
+
+--
+-- Name: TABLE tr_bedelsiz_duyuru; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.tr_bedelsiz_duyuru IS 'BIST bedelsiz bölünmeleri ve KAP duyuru tarihleri. Kaynak: TradeLab bist_bedelsiz_ev (686 satır, olduğu gibi taşındı 2026-12-23, md5 155631ee84ea9c73ce52d82b2dd6f2e4). Eşleme otomatik yapıldı: bölünmeden önceki ilk sermaye artırımı bildirimi. Temettüden bedelsizlerde (ik = 0) ve özeti "onay / tescil / hak kullanım" içeren satırlarda tarih karar duyurusu olmayabilir. Çekim yöntemi: tradelab kart #63.';
+
+
+--
+-- Name: tr_bedelsiz_getiri; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.tr_bedelsiz_getiri (
+    code text,
+    tarih date,
+    day0 date,
+    mod text,
+    tavan0 boolean,
+    tavan_seri integer,
+    p0 double precision,
+    r30 double precision,
+    r60 double precision,
+    r120 double precision,
+    xu30 double precision,
+    xu60 double precision,
+    xu120 double precision,
+    ew30 double precision,
+    ew60 double precision,
+    ew120 double precision,
+    r5 double precision,
+    r10 double precision,
+    xu5 double precision,
+    xu10 double precision
+);
+
+
+--
+-- Name: TABLE tr_bedelsiz_getiri; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.tr_bedelsiz_getiri IS 'BIST bedelsiz olaylarının giriş günü ve getirileri (466 olay). TradeLab bist_bedelsiz_r''den olduğu gibi taşındı (23 Aralık 2026, md5 09295a01ff4b531bccfc90cc8e103348). Türetilmiş bir ölçüm sonucudur, ham veri değildir. day0 eşlemesi tr_bedelsiz_duyuru''daki duyuru zamanına dayanır; orada bilinen eşleme hataları olabilir (KORDS örneği: bu tablodaki day0 2025-09-29, düzeltilmiş duyuru 27.07.2026).';
+
+
+--
+-- Name: tr_bedelsiz_kap_bildirim; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.tr_bedelsiz_kap_bildirim (
+    code text,
+    tarih date,
+    pencere integer,
+    disclosure_index bigint,
+    publish_ts timestamp without time zone,
+    subject text,
+    summary text,
+    dtype text,
+    dclass text
+);
+
+
+--
+-- Name: TABLE tr_bedelsiz_kap_bildirim; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.tr_bedelsiz_kap_bildirim IS 'KAP''tan çekilmiş ham bildirimler (bedelsiz olaylarının etrafındaki pencereler). TradeLab kap_bd_bildirim''den olduğu gibi taşındı (23 Aralık 2026, md5 dc9cd9cdf2028d3b3115213a246d256f). Aynı bildirim birden fazla olayın penceresine girebilir; disclosure_index tek başına anahtar değil. publish_ts İstanbul saati. Çekim yöntemi: tradelab kart #63.';
+
+
+--
 -- Name: tr_capinc; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -19982,6 +20079,27 @@ CREATE POLICY kapi_oku ON public.tl_mevduat_endeks FOR SELECT TO tradelab_reader
 
 
 --
+-- Name: tr_bedelsiz_duyuru kapi_oku; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY kapi_oku ON public.tr_bedelsiz_duyuru FOR SELECT TO tradelab_reader USING (true);
+
+
+--
+-- Name: tr_bedelsiz_getiri kapi_oku; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY kapi_oku ON public.tr_bedelsiz_getiri FOR SELECT TO tradelab_reader USING (true);
+
+
+--
+-- Name: tr_bedelsiz_kap_bildirim kapi_oku; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY kapi_oku ON public.tr_bedelsiz_kap_bildirim FOR SELECT TO tradelab_reader USING (true);
+
+
+--
 -- Name: tr_capinc kapi_oku; Type: POLICY; Schema: public; Owner: -
 --
 
@@ -20811,6 +20929,24 @@ ALTER TABLE public.symbols ENABLE ROW LEVEL SECURITY;
 --
 
 ALTER TABLE public.tl_mevduat_endeks ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: tr_bedelsiz_duyuru; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.tr_bedelsiz_duyuru ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: tr_bedelsiz_getiri; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.tr_bedelsiz_getiri ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: tr_bedelsiz_kap_bildirim; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.tr_bedelsiz_kap_bildirim ENABLE ROW LEVEL SECURITY;
 
 --
 -- Name: tr_capinc; Type: ROW SECURITY; Schema: public; Owner: -
