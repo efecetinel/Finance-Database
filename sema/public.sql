@@ -14898,6 +14898,28 @@ CREATE TABLE public.bist_qa_yahoo (
 
 
 --
+-- Name: bist_sektor; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.bist_sektor (
+    symbol_id bigint NOT NULL,
+    code text,
+    sektor text,
+    endustri text,
+    kaynak text,
+    kaynak_tarih timestamp with time zone,
+    borsadan_cikmis boolean
+);
+
+
+--
+-- Name: TABLE bist_sektor; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.bist_sektor IS 'bist_mali''deki 683 BIST hissesi için sektör/endüstri. Kaynak: EODHD fundamentals GICS (General.GicSector/GicIndustry), sirket_bilgi''den kopya; İngilizce GICS adları, KAP sınıflaması değil. Sınıflama bugünkü haline aittir (tarihsel değil). Boş satırlar: EODHD''de sektörü olmayanlar (çoğu borsadan çıkmış). 2026-12-23.';
+
+
+--
 -- Name: bist_skylp_tv; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -18090,6 +18112,14 @@ ALTER TABLE ONLY public.bist_qa_yahoo
 
 
 --
+-- Name: bist_sektor bist_sektor_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bist_sektor
+    ADD CONSTRAINT bist_sektor_pkey PRIMARY KEY (symbol_id);
+
+
+--
 -- Name: bist_skylp_tv bist_skylp_tv_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -19374,6 +19404,12 @@ ALTER TABLE public.bist_qa_dolgu ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.bist_qa_yahoo ENABLE ROW LEVEL SECURITY;
 
 --
+-- Name: bist_sektor; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.bist_sektor ENABLE ROW LEVEL SECURITY;
+
+--
 -- Name: bist_skylp_tv; Type: ROW SECURITY; Schema: public; Owner: -
 --
 
@@ -19754,6 +19790,13 @@ CREATE POLICY kapi_oku ON public.bist_mali_ham FOR SELECT TO tradelab_reader USI
 --
 
 CREATE POLICY kapi_oku ON public.bist_mali_kalem FOR SELECT TO tradelab_reader USING (true);
+
+
+--
+-- Name: bist_sektor kapi_oku; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY kapi_oku ON public.bist_sektor FOR SELECT TO tradelab_reader USING (true);
 
 
 --
