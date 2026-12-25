@@ -13940,6 +13940,100 @@ end $$;
 
 
 --
+-- Name: tr_isy_mali_gece_baslat(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.tr_isy_mali_gece_baslat() RETURNS text
+    LANGUAGE plpgsql
+    AS $$
+declare son date := (date_trunc('quarter', (now() at time zone 'Europe/Istanbul')::date) - interval '1 day')::date; p jsonb; n int;
+begin
+  -- son 12 çeyrek sonu, en yeniden eskiye
+  select jsonb_agg(jsonb_build_array(extract(year from d)::int, extract(month from d)::int) order by d desc) into p
+  from (select (date_trunc('month', son) - (i*3 || ' months')::interval + interval '1 month' - interval '1 day')::date d from generate_series(0,11) i) z;
+  insert into tr_isy_mali_gece_q(code, grp, parca, donemler, rid, at, durum, deneme, n_satir, hata, gun)
+  select c.code, c.grp, k, jsonb_build_array(p->(k*4-4), p->(k*4-3), p->(k*4-2), p->(k*4-1)), null, null, 'bekliyor', 0, null, null, current_date
+  from (
+    -- son 3 yılda verisi olan şirketler, kendi grubuyla
+    select distinct code, grp from tr_isy_mali where yil*100+donem >= (extract(year from son)::int-3)*100 + extract(month from son)::int
+    union
+    -- tr_evren'de olup tr_isy_mali'de hiç satırı olmayanlar (yeni halka arzlar): grubu bilinmediği için üç grup denenir
+    select distinct e.code, g.grp from tr_evren e cross join (values ('XI_29'),('UFRS'),('UFRS_K')) g(grp)
+    where e.code is not null and not exists (select 1 from tr_isy_mali m where m.code=e.code)
+  ) c
+  cross join generate_series(1,3) k
+  on conflict (code, grp, parca) do update set donemler=excluded.donemler, rid=null, at=null, durum='bekliyor', deneme=0, n_satir=null, hata=null, gun=excluded.gun;
+  update tr_isy_mali_gece_q set durum='pasif' where gun <> current_date and durum <> 'pasif';
+  select count(*) into n from tr_isy_mali_gece_q where durum='bekliyor';
+  perform cron.alter_job((select jobid from cron.job where jobname='isy-mali-tick'), active := true);
+  return 'kuyruk '||n||', donemler '||p::text;
+end $$;
+
+
+--
+-- Name: tr_isy_mali_gece_tick(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.tr_isy_mali_gece_tick() RETURNS text
+    LANGUAGE plpgsql
+    AS $_$
+declare r record; e jsonb; k int; v jsonb; y int; d int; nk int; once bigint;
+begin
+  -- 1) gelen yanıtları işle
+  for r in select q.code, q.grp, q.parca, q.donemler, q.deneme, h.status_code, h.content, h.error_msg from tr_isy_mali_gece_q q
+           join net._http_response h on h.id=q.rid and h.created >= q.at - interval '2 minutes' where q.durum='gonderildi' loop
+    if r.status_code=200 and left(r.content,1)='{' and (r.content::jsonb->>'ok')='true' then
+      e := coalesce(r.content::jsonb->'value','[]'::jsonb);
+      nk := 0;
+      for k in 1..4 loop
+        y := (r.donemler->(k-1)->>0)::int; d := (r.donemler->(k-1)->>1)::int;
+        select jsonb_object_agg(x->>'itemCode', (x->>('value'||k))::numeric) filter (where x->>('value'||k) ~ '^-?[0-9.]+$') into v from jsonb_array_elements(e) x;
+        if v is not null and v <> '{}'::jsonb then
+          insert into tr_isy_mali(code, grp, yil, donem, v, ilk_gorulme) values (r.code, r.grp, y, d, v, now())
+          on conflict (code, yil, donem, grp) do update set v=excluded.v;
+          nk := nk+1;
+        end if;
+      end loop;
+      insert into tr_isy_mali_kalem(grp, item_code, ad)
+      select distinct on (x->>'itemCode') r.grp, x->>'itemCode', btrim(x->>'itemDescTr') from jsonb_array_elements(e) x where x->>'itemCode' is not null
+      on conflict (grp, item_code) do nothing;
+      update tr_isy_mali_gece_q set durum='bitti', n_satir=nk where code=r.code and grp=r.grp and parca=r.parca;
+    else
+      update tr_isy_mali_gece_q set durum=case when r.deneme>=3 then 'hata' else 'bekliyor' end, rid=null,
+        hata=coalesce(r.status_code::text,'')||' '||coalesce(left(r.error_msg,80), left(r.content,80),'')
+      where code=r.code and grp=r.grp and parca=r.parca;
+    end if;
+  end loop;
+  -- yanıtsız kalanlar
+  update tr_isy_mali_gece_q set durum=case when deneme>=3 then 'hata' else 'bekliyor' end, rid=null, hata='yanit yok'
+   where durum='gonderildi' and at < now() - interval '3 minutes';
+  -- 2) tek istek (saniyede en fazla 1)
+  for r in select code, grp, parca, donemler from tr_isy_mali_gece_q where durum='bekliyor' order by code, grp, parca limit 1 loop
+    update tr_isy_mali_gece_q set durum='gonderildi', at=now(), deneme=deneme+1,
+      rid = net.http_get('https://www.isyatirim.com.tr/_layouts/15/IsYatirim.Website/Common/Data.aspx/MaliTablo?companyCode='||r.code||'&exchange=TRY&financialGroup='||r.grp
+        ||'&year1='||(r.donemler->0->>0)||'&period1='||(r.donemler->0->>1)||'&year2='||(r.donemler->1->>0)||'&period2='||(r.donemler->1->>1)
+        ||'&year3='||(r.donemler->2->>0)||'&period3='||(r.donemler->2->>1)||'&year4='||(r.donemler->3->>0)||'&period4='||(r.donemler->3->>1), timeout_milliseconds:=60000)
+    where code=r.code and grp=r.grp and parca=r.parca;
+    return 'gonderildi '||r.code||'/'||r.parca;
+  end loop;
+  -- 3) bitti mi
+  if not exists (select 1 from tr_isy_mali_gece_q where durum in ('bekliyor','gonderildi')) then
+    perform cron.alter_job((select jobid from cron.job where jobname='isy-mali-tick'), active := false);
+    insert into veri_log(at,kapsam,sorun,kanit,islem,gerekce,durum)
+    select now(),'tr_isy_mali','Gece işi (İş Yatırım MaliTablo son 12 dönem)',
+      jsonb_build_object('istek_bitti',count(*) filter (where durum='bitti'),'istek_hata',count(*) filter (where durum='hata'),
+        'yazilan_satir',sum(n_satir),'yeni_satir',(select count(*) from tr_isy_mali where ilk_gorulme > now() - interval '6 hours'),
+        'toplam_satir',(select count(*) from tr_isy_mali),'kalem',(select count(*) from tr_isy_mali_kalem),
+        'hata_ornek',(select jsonb_agg(code||'/'||parca||': '||hata) from (select * from tr_isy_mali_gece_q where durum='hata' limit 5) z)),
+      'tr_isy_mali_gece_tick','gece işi', case when count(*) filter (where durum='hata')>0 then 'kismi' else 'tamam' end
+    from tr_isy_mali_gece_q where gun=current_date or durum<>'pasif';
+    return 'bitti';
+  end if;
+  return 'bekleniyor';
+end $_$;
+
+
+--
 -- Name: tr_isy_tick(integer); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -13968,6 +14062,204 @@ begin
   get diagnostics k = row_count;
   return k;
 end $$;
+
+
+--
+-- Name: tr_kap_fr_gece_collect(boolean); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.tr_kap_fr_gece_collect(p_son boolean DEFAULT false) RETURNS text
+    LANGUAGE plpgsql
+    AS $$
+declare r record; j jsonb; k int; toplam int := 0; once bigint; sonra bigint;
+begin
+  select count(*) into once from tr_kap_finansal_rapor;
+  for r in select q.mt, q.at, h.status_code, h.content, h.error_msg, h.id hid from tr_kap_fr_gece_q q
+           left join net._http_response h on h.id=q.rid and h.created >= q.at - interval '2 minutes' where q.durum='gonderildi' loop
+    if r.hid is null then continue; end if;
+    if r.status_code=200 and left(r.content,1)='[' then
+      j := r.content::jsonb;
+      insert into tr_kap_finansal_rapor
+      select distinct on ((e->>'disclosureIndex')::bigint) (e->>'disclosureIndex')::bigint, to_timestamp(e->>'publishDate','DD.MM.YYYY HH24:MI:SS')::timestamp, e->>'stockCodes', e->>'kapTitle', e->>'subject', e->>'summary',
+        nullif(e->>'year','')::int, nullif(e->>'period','')::int, e->>'ruleType', e->>'disclosureClass', e->>'disclosureType', e->>'disclosureCategory',
+        (e->>'isLate')::boolean, (e->>'isOldKap')::boolean, e->>'modifyStatus', e->>'fundCode', e->>'relatedStocks'
+      from jsonb_array_elements(j) e where e->>'disclosureIndex' is not null
+      on conflict (disclosure_index) do update set publish_ts=excluded.publish_ts, stock_codes=excluded.stock_codes, kap_title=excluded.kap_title, subject=excluded.subject,
+        summary=excluded.summary, yil=excluded.yil, donem=excluded.donem, rule_type=excluded.rule_type, dclass=excluded.dclass, dtype=excluded.dtype, dcategory=excluded.dcategory,
+        is_late=excluded.is_late, is_old_kap=excluded.is_old_kap, modify_status=excluded.modify_status, fund_code=excluded.fund_code, related_stocks=excluded.related_stocks;
+      get diagnostics k = row_count; toplam := toplam + k;
+      update tr_kap_fr_gece_q set durum='bitti', n=jsonb_array_length(j) where mt=r.mt;
+    else
+      update tr_kap_fr_gece_q set durum='hata', hata=coalesce(r.status_code::text,'')||' '||coalesce(left(r.error_msg,80), left(r.content,80),'') where mt=r.mt;
+    end if;
+  end loop;
+  select count(*) into sonra from tr_kap_finansal_rapor;
+  if p_son or not exists (select 1 from tr_kap_fr_gece_q where durum='gonderildi') then
+    insert into veri_log(at,kapsam,sorun,kanit,islem,gerekce,durum)
+    select now(),'tr_kap_finansal_rapor','Gece işi (KAP FR son 10 gün)',
+      jsonb_build_object('upsert',toplam,'yeni',sonra-once,'toplam',sonra,'istekler',(select jsonb_agg(jsonb_build_object('mt',mt,'durum',durum,'n',n,'hata',hata)) from tr_kap_fr_gece_q)),
+      'tr_kap_fr_gece_collect','gece işi', case when exists (select 1 from tr_kap_fr_gece_q where durum<>'bitti') then 'kismi' else 'tamam' end
+    where not exists (select 1 from veri_log where kapsam='tr_kap_finansal_rapor' and sorun like 'Gece işi%' and at > now() - interval '3 hours');
+  end if;
+  return 'upsert '||toplam||', yeni '||(sonra-once);
+end $$;
+
+
+--
+-- Name: tr_kap_fr_gece_fire(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.tr_kap_fr_gece_fire() RETURNS text
+    LANGUAGE plpgsql
+    AS $$
+declare r record; v_id bigint; d0 date := (now() at time zone 'Europe/Istanbul')::date - 10; d1 date := (now() at time zone 'Europe/Istanbul')::date;
+begin
+  for r in select unnest(array['','IGS']) mt loop
+    v_id := net.http_post(url:='https://www.kap.org.tr/tr/api/disclosure/members/byCriteria',
+      body:=jsonb_build_object('fromDate',to_char(d0,'YYYY-MM-DD'),'toDate',to_char(d1,'YYYY-MM-DD'),'memberType',r.mt,'mkkMemberOidList','[]'::jsonb,'subjectList','[]'::jsonb,'disclosureClass','FR'),
+      headers:='{"Content-Type":"application/json","Accept":"application/json"}'::jsonb, timeout_milliseconds:=120000);
+    insert into tr_kap_fr_gece_q(mt,d0,d1,rid,at,durum,n,hata) values (r.mt,d0,d1,v_id,now(),'gonderildi',null,null)
+      on conflict (mt) do update set d0=excluded.d0, d1=excluded.d1, rid=excluded.rid, at=excluded.at, durum='gonderildi', n=null, hata=null;
+  end loop;
+  return 'gonderildi '||d0||'..'||d1;
+end $$;
+
+
+--
+-- Name: tr_kap_mali_kuyruk(integer, integer, text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.tr_kap_mali_kuyruk(p_yil integer, p_donem integer, p_kaynak text) RETURNS integer
+    LANGUAGE plpgsql
+    AS $$
+-- p_kaynak='gece': yalnız son 11 günde yayımlanan 'Finansal Rapor' bildirimleri (KAP gece işinin 10 günlük penceresi)
+-- p_kaynak='ilk' : verilen yil/donem'in bildirimleri
+declare n int;
+begin
+  insert into tr_kap_mali_durum(disclosure_index, code, yil, donem, durum, deneme, kaynak)
+  select f.disclosure_index, btrim(split_part(f.stock_codes, ',', 1)), f.yil, f.donem, 'bekliyor', 0, p_kaynak
+  from tr_kap_finansal_rapor f
+  where f.subject = 'Finansal Rapor'
+    and case when p_kaynak = 'gece' then f.publish_ts >= (now() at time zone 'Europe/Istanbul') - interval '11 days'
+             else f.yil = p_yil and f.donem = p_donem end
+  on conflict (disclosure_index) do nothing;
+  get diagnostics n = row_count;
+  if exists (select 1 from tr_kap_mali_durum where durum = 'bekliyor') then
+    perform cron.alter_job((select jobid from cron.job where jobname='kap-mali-tick'), active := true);
+  end if;
+  return n;
+end $$;
+
+
+--
+-- Name: tr_kap_mali_parse(bigint, text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.tr_kap_mali_parse(p_di bigint, s text) RETURNS integer
+    LANGUAGE plpgsql
+    SET statement_timeout TO '0'
+    AS $_$
+declare v_sunum text; v_nit text; v_cur text; v_carp numeric; n int;
+begin
+  v_sunum := btrim(substring(s from 'Sunum Para Birimi\\u003c/td\\u003e.*?\\u003ctd\\u003e([^\\]*)\\u003c/td'));
+  v_nit := btrim(substring(s from 'Finansal Tablo Niteliği\\u003c/td\\u003e.*?\\u003ctd\\u003e([^\\]*)\\u003c/td'));
+  v_cur := btrim(regexp_replace(coalesce(v_sunum,''), '^[0-9.]+\s*', ''));
+  v_carp := case when v_sunum ~ '^[0-9.]+\s' then replace(substring(v_sunum from '^([0-9.]+)'),'.','')::numeric else 1 end;
+  with k(kalem, element, tur) as (values
+    ('hasilat','ifrs-full_Revenue','d'), ('esas_faaliyet_kari','ifrs-full_ProfitLossFromOperatingActivities','d'),
+    ('ana_ortaklik_payi','ifrs-full_ProfitLossAttributableToOwnersOfParent','d'), ('donem_kari','ifrs-full_ProfitLoss','d'),
+    ('donen_varliklar','ifrs-full_CurrentAssets','i'), ('nakit','ifrs-full_CashAndCashEquivalents','i'),
+    ('maddi_duran_varliklar','ifrs-full_PropertyPlantAndEquipment','i'), ('toplam_varliklar','ifrs-full_Assets','i'),
+    ('kisa_vadeli_yukumlulukler','ifrs-full_CurrentLiabilities','i'), ('uzun_vadeli_yukumlulukler','ifrs-full_NoncurrentLiabilities','i'),
+    ('toplam_ozkaynaklar','ifrs-full_Equity','i'), ('ana_ortakliga_ait_ozkaynaklar','ifrs-full_EquityAttributableToOwnersOfParent','i')),
+  t0 as (select ord tno, x, substring(x from '^([a-z_0-9]+)') rol from regexp_split_to_table(s, 'financial-table tbl_') with ordinality z(x, ord) where ord>1),
+  t as (select distinct on (rol) * from t0 order by rol, tno),
+  h as (select t.tno, (3 + hh.o)::int colid, btrim(hh.m[1]) baslik, btrim(hh.m[2]) tarih from t,
+        regexp_matches(t.x, 'class=\\"context-header\\"(?: column-id=\\"\d+\\")?\\u003e\\u003cdiv\\u003e\\u003cdiv class=\\"gwt-HTML multi-language-content content-tr\\" style=\\"display: block;\\"\\u003e([^\\]*)\\u003cbr/\\u003e([^\\]*)\\u003c/div', 'g') with ordinality hh(m, o)),
+  tt as (select tno, case when bool_and(tarih ~ '^\d{2}\.\d{2}\.\d{4}$') then 'i' when bool_and(tarih ~ '^\d{2}\.\d{2}\.\d{4}\s*-\s*\d{2}\.\d{2}\.\d{4}$') then 'd' end tur, count(*) nh from h group by tno),
+  r as (select t.tno, t.rol, rr.ord rord, substring(rr.x from 'taxonomy-field-name\\"\\u003e([^|\\]*)\|') el, rr.x
+        from t join tt using (tno), regexp_split_to_table(t.x, 'taxonomy-field-name-cell') with ordinality rr(x, ord) where rr.ord>1 and tt.nh <= 6),
+  v as (select r.tno, r.rol, r.rord, r.el, m[1]::int kolon, m[2] val from r join k on k.element=r.el,
+        regexp_matches(r.x, 'col-order-class-(\d+)\\"\\u003e\\u003cdiv\\u003e\\u003cdiv class=\\"[^\\]*\\" title=\\"([^\\]*)\\"', 'g') m),
+  vv as (select k.kalem, v.*, h.baslik, h.tarih from v join k on k.element=v.el join tt on tt.tno=v.tno and tt.tur=k.tur
+         join h on h.tno=v.tno and h.colid=v.kolon where v.val ~ '^-?[0-9]+(\.[0-9]+)?$'),
+  ilk as (select distinct on (kalem) kalem, tno from vv order by kalem, tno),
+  sec as (select distinct on (vv.kalem, vv.kolon) vv.* from vv join ilk using (kalem, tno) order by vv.kalem, vv.kolon, vv.rord)
+  insert into tr_kap_mali(disclosure_index, code, stock_codes, yil, donem, kalem, element, rol, kolon, kolon_baslik, bas_tarih, bit_tarih, ham_deger, deger_tl, para_birimi, yuvarlama, sunum_ham, konsolide, okundu)
+  select p_di, btrim(split_part(f.stock_codes, ',', 1)), f.stock_codes, f.yil, f.donem, sec.kalem, sec.el, sec.rol, sec.kolon, sec.baslik,
+    case when sec.tarih ~ '-' then to_date(btrim(split_part(sec.tarih,'-',1)),'DD.MM.YYYY') end,
+    to_date(btrim(case when sec.tarih ~ '-' then split_part(sec.tarih,'-',2) else sec.tarih end),'DD.MM.YYYY'),
+    sec.val::numeric, case when v_cur in ('TL','TRY') then round(sec.val::numeric * v_carp) end, v_cur, v_carp, v_sunum,
+    case when v_nit ilike 'Konsolide Olmayan%' then false when v_nit ilike 'Konsolide%' then true end, now()
+  from sec join tr_kap_finansal_rapor f on f.disclosure_index=p_di
+  on conflict (disclosure_index, kalem, kolon) do update set ham_deger=excluded.ham_deger, deger_tl=excluded.deger_tl, kolon_baslik=excluded.kolon_baslik,
+    bas_tarih=excluded.bas_tarih, bit_tarih=excluded.bit_tarih, para_birimi=excluded.para_birimi, yuvarlama=excluded.yuvarlama, sunum_ham=excluded.sunum_ham, konsolide=excluded.konsolide, okundu=now();
+  get diagnostics n = row_count;
+  return n;
+end $_$;
+
+
+--
+-- Name: tr_kap_mali_tick(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.tr_kap_mali_tick() RETURNS text
+    LANGUAGE plpgsql
+    SET statement_timeout TO '0'
+    AS $$
+-- KAP sayfası 429 dönebiliyor: istekler arası en az 6 sn, 429 sonrası 15 dk (429 deneme sayılmaz) bekleme
+declare r record; k int;
+begin
+  for r in select d.disclosure_index, d.deneme, h.status_code, h.content, h.error_msg from tr_kap_mali_durum d
+           join net._http_response h on h.id=d.rid and h.created >= d.at - interval '2 minutes' where d.durum='gonderildi' loop
+    if r.status_code=200 and position('financial-table tbl_' in r.content) > 0 then
+      begin
+        k := tr_kap_mali_parse(r.disclosure_index, r.content);
+        update tr_kap_mali_durum set durum=case when k>0 then 'okundu' else 'bos' end, n_satir=k, hata=null where disclosure_index=r.disclosure_index;
+      exception when others then
+        update tr_kap_mali_durum set durum='hata', hata='parse: '||left(sqlerrm,120) where disclosure_index=r.disclosure_index;
+      end;
+    elsif r.status_code=200 then
+      update tr_kap_mali_durum set durum='bos', n_satir=0, hata='tablo yok' where disclosure_index=r.disclosure_index;
+    elsif r.status_code=429 then
+      update tr_kap_mali_durum set durum='bekliyor', deneme=greatest(r.deneme-1,0), rid=null, hata='429' where disclosure_index=r.disclosure_index;
+    else
+      update tr_kap_mali_durum set durum=case when r.deneme>=3 then 'hata' else 'bekliyor' end, rid=null,
+        hata=coalesce(r.status_code::text,'')||' '||coalesce(left(r.error_msg,80),'') where disclosure_index=r.disclosure_index;
+    end if;
+  end loop;
+  update tr_kap_mali_durum set durum=case when deneme>=3 then 'hata' else 'bekliyor' end, rid=null, hata='yanit yok'
+   where durum='gonderildi' and at < now() - interval '3 minutes';
+  if exists (select 1 from tr_kap_mali_durum where hata='429' and at > now() - interval '15 minutes') then return 'bekleme (429)'; end if;
+  if exists (select 1 from tr_kap_mali_durum where at > now() - interval '6 seconds') then return 'aralik'; end if;
+  for r in select disclosure_index from tr_kap_mali_durum where durum='bekliyor' order by disclosure_index limit 1 loop
+    update tr_kap_mali_durum set durum='gonderildi', at=now(), deneme=deneme+1,
+      rid = net.http_get('https://www.kap.org.tr/tr/Bildirim/'||r.disclosure_index, headers := '{"User-Agent":"Mozilla/5.0","Accept":"text/html"}'::jsonb, timeout_milliseconds := 90000)
+    where disclosure_index=r.disclosure_index;
+    return 'gonderildi '||r.disclosure_index;
+  end loop;
+  if not exists (select 1 from tr_kap_mali_durum where durum in ('bekliyor','gonderildi')) then
+    perform cron.alter_job((select jobid from cron.job where jobname='kap-mali-tick'), active := false);
+    insert into veri_log(at,kapsam,sorun,kanit,islem,gerekce,durum)
+    select now(),'tr_kap_mali','KAP finansal rapor okuyucusu turu bitti',
+      jsonb_build_object('okundu',count(*) filter (where durum='okundu'),'bos',count(*) filter (where durum='bos'),'hata',count(*) filter (where durum='hata'),
+        'satir',(select count(*) from tr_kap_mali)), 'tr_kap_mali_tick','gece işi / ilk yükleme', 'tamam'
+    from tr_kap_mali_durum where at > now() - interval '12 hours';
+    return 'bitti';
+  end if;
+  return 'bekleniyor';
+end $$;
+
+
+--
+-- Name: tr_mali_al(text, text, jsonb); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.tr_mali_al(p_token text, p_tablo text, p_rows jsonb) RETURNS integer
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'public'
+    AS $$
+begin raise exception 'kapali: tek kullanimlik tasima fonksiyonu (2026-12-25)'; end $$;
 
 
 --
@@ -17609,6 +17901,20 @@ CREATE TABLE public.tr_code_map (
 
 
 --
+-- Name: tr_evren; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.tr_evren (
+    period_start date,
+    period_end date,
+    symbol_id bigint,
+    code text,
+    grup text,
+    ele text
+);
+
+
+--
 -- Name: tr_fetch; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -17761,6 +18067,50 @@ CREATE TABLE public.tr_isy (
 
 
 --
+-- Name: tr_isy_mali; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.tr_isy_mali (
+    code text NOT NULL,
+    grp text NOT NULL,
+    yil integer NOT NULL,
+    donem integer NOT NULL,
+    v jsonb,
+    ilk_gorulme timestamp with time zone
+);
+
+
+--
+-- Name: tr_isy_mali_gece_q; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.tr_isy_mali_gece_q (
+    code text NOT NULL,
+    grp text NOT NULL,
+    parca integer NOT NULL,
+    donemler jsonb,
+    rid bigint,
+    at timestamp with time zone,
+    durum text,
+    deneme integer DEFAULT 0,
+    n_satir integer,
+    hata text,
+    gun date
+);
+
+
+--
+-- Name: tr_isy_mali_kalem; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.tr_isy_mali_kalem (
+    grp text NOT NULL,
+    item_code text NOT NULL,
+    ad text
+);
+
+
+--
 -- Name: tr_isy_q; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -17788,6 +18138,93 @@ CREATE TABLE public.tr_jumps (
 
 
 --
+-- Name: tr_kap_finansal_rapor; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.tr_kap_finansal_rapor (
+    disclosure_index bigint NOT NULL,
+    publish_ts timestamp without time zone,
+    stock_codes text,
+    kap_title text,
+    subject text,
+    summary text,
+    yil integer,
+    donem integer,
+    rule_type text,
+    dclass text,
+    dtype text,
+    dcategory text,
+    is_late boolean,
+    is_old_kap boolean,
+    modify_status text,
+    fund_code text,
+    related_stocks text
+);
+
+
+--
+-- Name: tr_kap_fr_gece_q; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.tr_kap_fr_gece_q (
+    mt text NOT NULL,
+    d0 date,
+    d1 date,
+    rid bigint,
+    at timestamp with time zone,
+    durum text,
+    n integer,
+    hata text
+);
+
+
+--
+-- Name: tr_kap_mali; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.tr_kap_mali (
+    disclosure_index bigint NOT NULL,
+    code text,
+    stock_codes text,
+    yil integer,
+    donem integer,
+    kalem text NOT NULL,
+    element text,
+    rol text,
+    kolon integer NOT NULL,
+    kolon_baslik text,
+    bas_tarih date,
+    bit_tarih date,
+    ham_deger numeric,
+    deger_tl numeric,
+    para_birimi text,
+    yuvarlama numeric,
+    sunum_ham text,
+    konsolide boolean,
+    okundu timestamp with time zone DEFAULT now()
+);
+
+
+--
+-- Name: tr_kap_mali_durum; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.tr_kap_mali_durum (
+    disclosure_index bigint NOT NULL,
+    code text,
+    yil integer,
+    donem integer,
+    durum text,
+    rid bigint,
+    at timestamp with time zone,
+    deneme integer DEFAULT 0,
+    n_satir integer,
+    hata text,
+    kaynak text
+);
+
+
+--
 -- Name: tr_manip_excl; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -17810,6 +18247,18 @@ CREATE TABLE public.tr_manip_excl2 (
     end_d date,
     max_mult double precision,
     gap_share double precision
+);
+
+
+--
+-- Name: tr_manip_liste; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.tr_manip_liste (
+    symbol_id bigint,
+    code text,
+    kaynak text,
+    eklendi date
 );
 
 
@@ -18944,6 +19393,30 @@ ALTER TABLE ONLY public.tr_idx_mem
 
 
 --
+-- Name: tr_isy_mali_gece_q tr_isy_mali_gece_q_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.tr_isy_mali_gece_q
+    ADD CONSTRAINT tr_isy_mali_gece_q_pkey PRIMARY KEY (code, grp, parca);
+
+
+--
+-- Name: tr_isy_mali_kalem tr_isy_mali_kalem_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.tr_isy_mali_kalem
+    ADD CONSTRAINT tr_isy_mali_kalem_pkey PRIMARY KEY (grp, item_code);
+
+
+--
+-- Name: tr_isy_mali tr_isy_mali_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.tr_isy_mali
+    ADD CONSTRAINT tr_isy_mali_pkey PRIMARY KEY (code, yil, donem, grp);
+
+
+--
 -- Name: tr_isy tr_isy_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -18957,6 +19430,38 @@ ALTER TABLE ONLY public.tr_isy
 
 ALTER TABLE ONLY public.tr_isy_q
     ADD CONSTRAINT tr_isy_q_pkey PRIMARY KEY (code);
+
+
+--
+-- Name: tr_kap_finansal_rapor tr_kap_finansal_rapor_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.tr_kap_finansal_rapor
+    ADD CONSTRAINT tr_kap_finansal_rapor_pkey PRIMARY KEY (disclosure_index);
+
+
+--
+-- Name: tr_kap_fr_gece_q tr_kap_fr_gece_q_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.tr_kap_fr_gece_q
+    ADD CONSTRAINT tr_kap_fr_gece_q_pkey PRIMARY KEY (mt);
+
+
+--
+-- Name: tr_kap_mali_durum tr_kap_mali_durum_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.tr_kap_mali_durum
+    ADD CONSTRAINT tr_kap_mali_durum_pkey PRIMARY KEY (disclosure_index);
+
+
+--
+-- Name: tr_kap_mali tr_kap_mali_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.tr_kap_mali
+    ADD CONSTRAINT tr_kap_mali_pkey PRIMARY KEY (disclosure_index, kalem, kolon);
 
 
 --
@@ -20542,6 +21047,13 @@ CREATE POLICY kapi_oku_ath ON public.tr_code_map FOR SELECT TO athunter_reader U
 
 
 --
+-- Name: tr_evren kapi_oku_ath; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY kapi_oku_ath ON public.tr_evren FOR SELECT TO athunter_reader USING (true);
+
+
+--
 -- Name: tr_ff kapi_oku_ath; Type: POLICY; Schema: public; Owner: -
 --
 
@@ -20577,10 +21089,38 @@ CREATE POLICY kapi_oku_ath ON public.tr_isy FOR SELECT TO athunter_reader USING 
 
 
 --
+-- Name: tr_isy_mali kapi_oku_ath; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY kapi_oku_ath ON public.tr_isy_mali FOR SELECT TO athunter_reader USING (true);
+
+
+--
+-- Name: tr_isy_mali_kalem kapi_oku_ath; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY kapi_oku_ath ON public.tr_isy_mali_kalem FOR SELECT TO athunter_reader USING (true);
+
+
+--
 -- Name: tr_jumps kapi_oku_ath; Type: POLICY; Schema: public; Owner: -
 --
 
 CREATE POLICY kapi_oku_ath ON public.tr_jumps FOR SELECT TO athunter_reader USING (true);
+
+
+--
+-- Name: tr_kap_finansal_rapor kapi_oku_ath; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY kapi_oku_ath ON public.tr_kap_finansal_rapor FOR SELECT TO athunter_reader USING (true);
+
+
+--
+-- Name: tr_kap_mali kapi_oku_ath; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY kapi_oku_ath ON public.tr_kap_mali FOR SELECT TO athunter_reader USING (true);
 
 
 --
@@ -20595,6 +21135,13 @@ CREATE POLICY kapi_oku_ath ON public.tr_manip_excl FOR SELECT TO athunter_reader
 --
 
 CREATE POLICY kapi_oku_ath ON public.tr_manip_excl2 FOR SELECT TO athunter_reader USING (true);
+
+
+--
+-- Name: tr_manip_liste kapi_oku_ath; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY kapi_oku_ath ON public.tr_manip_liste FOR SELECT TO athunter_reader USING (true);
 
 
 --
@@ -21004,6 +21551,12 @@ ALTER TABLE public.tr_capinc ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.tr_code_map ENABLE ROW LEVEL SECURITY;
 
 --
+-- Name: tr_evren; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.tr_evren ENABLE ROW LEVEL SECURITY;
+
+--
 -- Name: tr_fetch; Type: ROW SECURITY; Schema: public; Owner: -
 --
 
@@ -21070,6 +21623,24 @@ ALTER TABLE public.tr_idx_mem ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.tr_isy ENABLE ROW LEVEL SECURITY;
 
 --
+-- Name: tr_isy_mali; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.tr_isy_mali ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: tr_isy_mali_gece_q; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.tr_isy_mali_gece_q ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: tr_isy_mali_kalem; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.tr_isy_mali_kalem ENABLE ROW LEVEL SECURITY;
+
+--
 -- Name: tr_isy_q; Type: ROW SECURITY; Schema: public; Owner: -
 --
 
@@ -21082,6 +21653,30 @@ ALTER TABLE public.tr_isy_q ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.tr_jumps ENABLE ROW LEVEL SECURITY;
 
 --
+-- Name: tr_kap_finansal_rapor; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.tr_kap_finansal_rapor ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: tr_kap_fr_gece_q; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.tr_kap_fr_gece_q ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: tr_kap_mali; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.tr_kap_mali ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: tr_kap_mali_durum; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.tr_kap_mali_durum ENABLE ROW LEVEL SECURITY;
+
+--
 -- Name: tr_manip_excl; Type: ROW SECURITY; Schema: public; Owner: -
 --
 
@@ -21092,6 +21687,12 @@ ALTER TABLE public.tr_manip_excl ENABLE ROW LEVEL SECURITY;
 --
 
 ALTER TABLE public.tr_manip_excl2 ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: tr_manip_liste; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.tr_manip_liste ENABLE ROW LEVEL SECURITY;
 
 --
 -- Name: tr_master; Type: ROW SECURITY; Schema: public; Owner: -
