@@ -28,7 +28,7 @@ begin
    where durum='gonderildi' and at < now() - interval '3 minutes';
   if exists (select 1 from tr_kap_mali_durum where hata='429' and at > now() - interval '15 minutes') then return 'bekleme (429)'; end if;
   if exists (select 1 from tr_kap_mali_durum where at > now() - interval '6 seconds') then return 'aralik'; end if;
-  for r in select disclosure_index from tr_kap_mali_durum where durum='bekliyor' order by disclosure_index limit 1 loop
+  for r in select disclosure_index from tr_kap_mali_durum where durum='bekliyor' order by (kaynak='gece') desc, yil desc, donem desc, disclosure_index desc limit 1 loop
     update tr_kap_mali_durum set durum='gonderildi', at=now(), deneme=deneme+1,
       rid = net.http_get('https://www.kap.org.tr/tr/Bildirim/'||r.disclosure_index, headers := '{"User-Agent":"Mozilla/5.0","Accept":"text/html"}'::jsonb, timeout_milliseconds := 90000)
     where disclosure_index=r.disclosure_index;

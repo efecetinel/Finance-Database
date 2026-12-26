@@ -29,7 +29,7 @@ isy-mali-tick,1 seconds,f,select tr_isy_mali_gece_tick()
 kap-fr-gece-collect,57 23 * * *,t,select tr_kap_fr_gece_collect(true)
 kap-fr-gece-fire,47 23 * * *,t,select tr_kap_fr_gece_fire()
 kap-mali-gece,2 0 * * *,t,"select tr_kap_mali_kuyruk(null, null, 'gece')"
-kap-mali-tick,1 seconds,t,select tr_kap_mali_tick()
+kap-mali-tick,1 seconds,f,select tr_kap_mali_tick()
 kazanc-collect-1,25 22 * * 1-5,t,set statement_timeout=0; select public.kazanc_collect()
 kazanc-collect-2,30 22 * * 1-5,t,set statement_timeout=0; select public.kazanc_collect()
 kazanc-collect-3,40 22 * * 1-5,t,set statement_timeout=0; select public.kazanc_collect()
